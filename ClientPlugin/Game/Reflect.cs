@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Reflection;
 
 namespace ClientPlugin.Game;
@@ -7,6 +8,8 @@ namespace ClientPlugin.Game;
 /// Member lookup that never throws AmbiguousMatchException. Game classes re-declare members with "new"
 /// (FunctionalBlockComponent.Definition hides CubeBlockComponent.Definition), and Type.GetProperty(name)
 /// throws for those. These helpers walk from the most derived type up and return the first match.
+/// Member looks are cached per (type, name), misses too: the walk runs once per type, not per call (hub review of
+/// PR #42: reading a big blueprint looked members up for every block).
 /// </summary>
 internal static class Reflect
 {
@@ -31,8 +34,11 @@ internal static class Reflect
         return null;
     }
 
-    /// <summary>Property first, then field.</summary>
-    public static MemberInfo Member(Type type, string name) => (MemberInfo)Property(type, name) ?? Field(type, name);
+    private static readonly ConcurrentDictionary<(Type, string), MemberInfo> Members = new();
+
+    /// <summary>Property first, then field. Cached; null when the type has neither.</summary>
+    public static MemberInfo Member(Type type, string name) =>
+        type == null ? null : Members.GetOrAdd((type, name), key => (MemberInfo)Property(key.Item1, key.Item2) ?? Field(key.Item1, key.Item2));
 
     public static object Get(MemberInfo member, object target) => member switch
     {

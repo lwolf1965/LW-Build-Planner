@@ -21,7 +21,8 @@ namespace ClientPlugin.Screens;
 /// Opened with Ctrl+N anywhere in a world or from the plugin's config button in Pulsar.
 /// In the G menu + adds blocks directly; in the window every change is a button.
 /// Every change to the list is made here with buttons, never with stray keys. Texts come from Policy/Tr (13 languages).
-/// The window only shows snapshots (PlanStore, PlanService.LastView, OrderBook.Lines) and queues actions for the game
+/// Under the title: the grid selector (Auto, or one of the grids within 1 km; Lone 2026-12-30).
+/// The window only shows snapshots of the chosen grid's plan (GridPlans.Current: its List, LastView, Orders.Lines) and queues actions for the game
 /// thread; it never touches the world. Redrawn once a second while open.
 /// Layout: Grid with the cards in a ScrollViewer in the * row, so the buttons always stay on screen. The window is
 /// redrawn only when its data changed, and the scroll position is put back afterwards, so reading a long order is calm.
@@ -43,6 +44,16 @@ internal class PlannerScreen : ScreenView
     private ScrollViewer scroll;
     private TextBlock elapsedText;
     private DispatcherTimer timer;
+    private TextBlock title;
+    private ComboBox gridBox;
+    /// <summary>The menu the selector was filled from; a newer one refills it.</summary>
+    private GridMenu gridMenu;
+    /// <summary>The selector is being filled: its SelectionChanged is not a click.</summary>
+    private bool fillingGrids;
+    /// <summary>The plan on the screen (GridPlans.Current when last drawn); null: no grid with crafters is near. Every button acts on it.</summary>
+    private GridPlan shown;
+    /// <summary>The first look for the nearest grid was answered.</summary>
+    private bool found;
     private Button check, orderAll, orderMissing, clearList;
     /// <summary>Set when an order button is clicked: the order buttons stay off until the game thread has answered
     /// (a newer check result) or 3 s have passed, so a second click cannot order everything twice.</summary>
@@ -66,7 +77,7 @@ internal class PlannerScreen : ScreenView
                 PluginLog.Warn("Planner window: the game UI is not available.");
                 return;
             }
-            PlannerEngine.Enqueue(context => PlanService.Check(context, OrderMode.None));
+            GridPlans.Look(); // the nearest grid, and a check of its list
             sharedUi.CreateScreen<PlannerScreen>(new PlannerScreenViewModel(), showCursor: true);
         }
         catch (Exception e)
@@ -77,7 +88,7 @@ internal class PlannerScreen : ScreenView
 
     public PlannerScreen()
     {
-        var title = new TextBlock
+        title = new TextBlock
         {
             Text = "LW Build Planner", FontSize = 21, Foreground = Brushes.White,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
@@ -107,6 +118,24 @@ internal class PlannerScreen : ScreenView
         titleBar.Children.Add(settings);
         titleBar.Children.Add(close);
 
+        gridBox = new ComboBox
+        {
+            MinWidth = 360, MaxWidth = 640, Height = 32, MinHeight = 0, FontSize = 15, Margin = new Thickness(0, 8, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center, IsVisible = false,
+        };
+        ToolTip.SetTip(gridBox, SmallTip(Tr.T("tip.grid")));
+        ToolTip.SetPlacement(gridBox, PlacementMode.Top); // never over the opened list
+        ToolTip.SetShowDelay(gridBox, 700);
+        gridBox.SelectionChanged += (_, _) =>
+        {
+            if (fillingGrids || gridBox.SelectedItem is not ComboBoxItem item) return;
+            try { GridPlans.Choose(item.Tag as GridEntry); } // Auto has no entry
+            catch (Exception e) { PluginLog.Error("Grid selector failed: " + e); }
+        };
+        var top = new StackPanel { Orientation = Orientation.Vertical };
+        top.Children.Add(titleBar);
+        top.Children.Add(gridBox);
+
         content = new StackPanel { Orientation = Orientation.Vertical, Spacing = 2, Margin = new Thickness(12, 8, 12, 8) };
         scroll = new ScrollViewer
         {
@@ -117,7 +146,7 @@ internal class PlannerScreen : ScreenView
 
         // WrapPanel: longer button texts (other languages) go on to a second row instead of leaving the window.
         var buttons = new WrapPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        check = MakeButton(Tr.T("btn.check"), Tr.T("tip.check"), () => PlannerEngine.Enqueue(c => PlanService.Check(c, OrderMode.None)));
+        check = MakeButton(Tr.T("btn.check"), Tr.T("tip.check"), GridPlans.Look);
         buttons.Children.Add(check);
         orderAll = MakeButton(Tr.T("btn.orderAll"), Tr.T("tip.orderAll"), () => Order(OrderMode.All));
         buttons.Children.Add(orderAll);
@@ -125,13 +154,13 @@ internal class PlannerScreen : ScreenView
         buttons.Children.Add(orderMissing);
         clearList = MakeButton(Tr.T("btn.clearList"), Tr.T("tip.clearList"), () =>
         {
-            if (!Confirmed("clear")) return;
-            PlanStore.Clear();
+            if (shown is not { } plan || !Confirmed("clear")) return;
+            plan.List.Clear();
             PlannerEngine.Enqueue(c =>
             {
                 // A new list starts clean: finished orders of the old list go too. Running orders stay (stop them in their box).
-                if (!OrderBook.LedgerForCheck.Active) OrderBook.Reset();
-                PlanService.Check(c, OrderMode.None, quiet: true);
+                if (!plan.Orders.LedgerForCheck.Active) plan.Orders.Reset();
+                PlanService.Check(plan, c, OrderMode.None, quiet: true);
             });
         });
         buttons.Children.Add(clearList);
@@ -149,10 +178,10 @@ internal class PlannerScreen : ScreenView
         }, RoutingStrategies.Tunnel, handledEventsToo: true);
 
         var layout = new Grid { Margin = new Thickness(16), RowDefinitions = new RowDefinitions("Auto,*,Auto") };
-        Grid.SetRow(titleBar, 0);
+        Grid.SetRow(top, 0);
         Grid.SetRow(scroll, 1);
         Grid.SetRow(buttons, 2);
-        layout.Children.Add(titleBar);
+        layout.Children.Add(top);
         layout.Children.Add(scroll);
         layout.Children.Add(buttons);
 
@@ -197,17 +226,18 @@ internal class PlannerScreen : ScreenView
     /// <summary>Order all / Order missing: both order buttons go off at once until the game thread has answered.</summary>
     private void Order(OrderMode mode, bool orderWhatFits = false)
     {
+        if (shown is not { } plan) return;
         // Order all while orders run would make everything twice: say so instead of ordering (the button stays
         // clickable, so a click always gets an answer). Problems are answered by the check itself.
-        if (mode == OrderMode.All && OrderBook.Lines.Any(o => o.State != OrderState.Done && o.State != OrderState.Stopped))
+        if (mode == OrderMode.All && plan.Orders.Lines.Any(o => o.State != OrderState.Done && o.State != OrderState.Stopped))
         {
-            PlanStore.Say(Tr.T("hud.ordersRunning"));
+            plan.Say(Tr.T("hud.ordersRunning"));
             return;
         }
         // A second order click before the answer came back (at most 3 s) is ignored, so a quick double click cannot
         // order everything twice. The buttons are not greyed out for this: switching a button off inside its own
         // click can leave it "pressed" in Avalonia, and then the next click is lost.
-        var view = PlanService.LastView;
+        var view = plan.LastView;
         var answered = view != null && view.Time > viewBeforeClick;
         if (!answered && DateTime.Now - waitingSince < TimeSpan.FromSeconds(3))
         {
@@ -217,7 +247,7 @@ internal class PlannerScreen : ScreenView
         PluginLog.Info($"Window: order {mode}{(orderWhatFits ? " (blueprint: what fits)" : "")} sent to the game thread");
         waitingSince = DateTime.Now;
         viewBeforeClick = view?.Time ?? DateTime.MinValue;
-        PlannerEngine.Enqueue(c => PlanService.Check(c, mode, orderWhatFits: orderWhatFits));
+        PlannerEngine.Enqueue(c => PlanService.Check(plan, c, mode, orderWhatFits: orderWhatFits));
     }
 
     /// <summary>
@@ -263,15 +293,69 @@ internal class PlannerScreen : ScreenView
         return button;
     }
 
+    /// <summary>
+    /// Fills the selector after every look (window opened, Check, a grid selected). Not while its list is open: the
+    /// lines would move under the mouse. Hidden while no grid is in range.
+    /// </summary>
+    private void FillGrids()
+    {
+        var menu = GridPlans.Menu;
+        if (menu == null || ReferenceEquals(menu, gridMenu) || gridBox.IsDropDownOpen) return;
+        gridMenu = menu;
+        fillingGrids = true;
+        try
+        {
+            gridBox.Items.Clear();
+            gridBox.Items.Add(GridItem(Tr.T("grid.auto", menu.AutoName), null));
+            foreach (var entry in menu.Grids)
+                gridBox.Items.Add(GridItem(Tr.T("grid.line", entry.Name, N((long)Math.Round(entry.Metres)), entry.Crafters), entry));
+            var index = 0;
+            for (var i = 0; i < menu.Grids.Count; i++)
+                if (ReferenceEquals(menu.Grids[i].Grid, menu.Selected)) index = i + 1;
+            gridBox.SelectedIndex = index;
+            gridBox.IsVisible = menu.Grids.Count > 0;
+        }
+        finally { fillingGrids = false; }
+    }
+
+    private static ComboBoxItem GridItem(string text, GridEntry entry)
+        => new() { Content = new TextBlock { Text = text, FontSize = 15, TextTrimming = TextTrimming.CharacterEllipsis }, Tag = entry };
+
+    /// <summary>The nearest grid is being looked for, or there is none in range: the window says so, only Check works.</summary>
+    private void DrawNoGrid(bool looking)
+    {
+        orderAll.IsEnabled = orderMissing.IsEnabled = clearList.IsEnabled = false;
+        check.IsEnabled = !looking;
+        var stamp = looking ? "looking" : "no grid";
+        if (stamp == lastDrawn) return;
+        lastDrawn = stamp;
+        content.Children.Clear();
+        elapsedText = null;
+        Line(Card(Tr.T("card.list")), Tr.T(looking ? "checking" : "hud.noGridNear"), looking ? Dim : Bad);
+    }
+
     private void Redraw()
     {
         try
         {
-            if (elapsedText != null) elapsedText.Text = OrderBook.ElapsedLabel(); // the clock runs without a rebuild
+            // Just opened: nothing is shown (or clickable) before the nearest grid is known. Check looks again later
+            // without emptying the window.
+            var looking = !found && GridPlans.Looking;
+            if (!looking) found = true;
+            shown = looking ? null : GridPlans.Current;
+            if (!looking) FillGrids();
+            title.Text = string.IsNullOrEmpty(shown?.Name) ? "LW Build Planner" : "LW Build Planner: " + shown.Name;
+            if (shown is not { } target)
+            {
+                DrawNoGrid(looking);
+                return;
+            }
+            var book = target.Orders;
+            if (elapsedText != null) elapsedText.Text = book.ElapsedLabel(); // the clock runs without a rebuild
 
-            var plan = PlanStore.Snapshot().OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
-            var view = PlanService.LastView;
-            var orders = OrderBook.Lines;
+            var plan = target.List.Snapshot().OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            var view = target.LastView;
+            var orders = book.Lines;
             // Order all / Order missing are grey while the last check says they are blocked (short of ore, no space, ...):
             // "Order missing" stays open when storage covers what "Order all" lacks. Check (or any list change) checks
             // again, e.g. after mining. Every click still checks storage first (Order() ignores a click while the
@@ -280,7 +364,7 @@ internal class PlannerScreen : ScreenView
             orderAll.IsEnabled = plan.Count > 0 && allOk;
             orderMissing.IsEnabled = plan.Count > 0 && (allOk || view.MissingOk);
             clearList.IsEnabled = plan.Count > 0;
-            check.IsEnabled = plan.Count > 0; // nothing to check in an empty list
+            check.IsEnabled = true; // also looks for the nearest grid again
             if (armed != null && DateTime.Now - armedAt > TimeSpan.FromSeconds(4))
             {
                 armed = null; // the second click did not come: back to normal
@@ -290,10 +374,10 @@ internal class PlannerScreen : ScreenView
             if (!Equals(clearList.Content, clearText)) clearList.Content = clearText;
 
             // Rebuild only when something changed, so hovering and scrolling are not disturbed every second.
-            var project = PlanStore.ProjectName;
-            var stamp = string.Join("|", plan.Select(p => p.Name + p.Count + (p.Project ? "p" : ""))) + "#" + project + "#" + armed + "#" + view?.Time.Ticks + "#"
+            var project = target.List.ProjectName;
+            var stamp = target.Name + "#" + string.Join("|", plan.Select(p => p.Name + p.Count + (p.Project ? "p" : ""))) + "#" + project + "#" + armed + "#" + view?.Time.Ticks + "#"
                         + view?.ProjectFits + "#"
-                        + OrderBook.OreShortText + "#"
+                        + book.OreShortText + "#"
                         + string.Join("|", orders.Select(o => $"{o.Item}{o.Done}/{o.Ordered}/{o.Waiting}/{o.Queued}/{o.State}{o.Detail}{o.Note}"));
             if (stamp == lastDrawn) return;
             lastDrawn = stamp;
@@ -316,7 +400,7 @@ internal class PlannerScreen : ScreenView
                 {
                     // In progress: which button ordered it (Lone 2026-11-20), so after a load it is clear the order goes on.
                     Text = Tr.T("list.project", project ?? "?", N(projectLines.Sum(p => (long)p.Count)), projectLines.Count)
-                           + (OrderBook.ProjectOrderedWith is { } orderedWith
+                           + (book.ProjectOrderedWith is { } orderedWith
                                ? "  " + Tr.T("list.inProgress", Tr.T(orderedWith == "All" ? "btn.orderAll" : "btn.orderMissing")) : ""),
                     FontSize = 16, FontWeight = FontWeight.Bold, Foreground = Head, VerticalAlignment = VerticalAlignment.Center,
                 });
@@ -333,10 +417,10 @@ internal class PlannerScreen : ScreenView
                     try
                     {
                         PluginLog.Info("Window: 'remove blueprint' clicked");
-                        if (Confirmed("project", PlanStore.ProjectStarted))
+                        if (Confirmed("project", target.List.ProjectStarted))
                         {
-                            PlanStore.RemoveProject();
-                            PlanService.Refresh();
+                            target.List.RemoveProject();
+                            target.Refresh();
                         }
                         lastDrawn = null;
                         Dispatcher.UIThread.Post(Redraw, DispatcherPriority.Background); // rebuilt after its click, not inside it
@@ -368,7 +452,7 @@ internal class PlannerScreen : ScreenView
             }
 
             // 2. Parts
-            var parts = Card(Tr.T("card.parts") + (view == null ? "" : $"   ({Tr.T("parts.checked", view.Time.ToString("HH:mm:ss"))}{(string.IsNullOrEmpty(view.Grid) ? "" : ", " + view.Grid)})"),
+            var parts = Card(Tr.T("card.parts") + (view == null ? "" : $"   ({Tr.T("parts.checked", view.Time.ToString("HH:mm:ss"))})"),
                 Tr.T("hint.parts"));
             if (view == null) Line(parts, Tr.T("checking"), Dim);
             else if (view.Parts.Count == 0) Line(parts, Tr.T("nothingToCheck"), Dim);
@@ -406,7 +490,7 @@ internal class PlannerScreen : ScreenView
                 var stop = MakeButton(stopText, Tr.T(over ? "tip.removeOrders" : "tip.stopOrders"), () =>
                 {
                     if (!over && !Confirmed("stop")) return; // removing finished orders needs no confirmation
-                    PlannerEngine.Enqueue(_ => OrderBook.Reset());
+                    PlannerEngine.Enqueue(_ => book.Reset());
                 });
                 stop.HorizontalAlignment = HorizontalAlignment.Right;
                 stop.Height = 28;
@@ -423,16 +507,16 @@ internal class PlannerScreen : ScreenView
                                    : Tr.T("orders.progress", finished, orders.Count, N(done), N(ordered), ordered > 0 ? 100 * done / ordered : 0),
                     FontSize = 16, Foreground = allDone ? Good : Brushes.White, FontWeight = FontWeight.Bold,
                 });
-                elapsedText = new TextBlock { Text = OrderBook.ElapsedLabel(), FontSize = 14, Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Right };
+                elapsedText = new TextBlock { Text = book.ElapsedLabel(), FontSize = 14, Foreground = Dim, HorizontalAlignment = HorizontalAlignment.Right };
                 Grid.SetColumn(elapsedText, 1);
                 headLine.Children.Add(elapsedText);
                 card.Children.Add(headLine);
                 card.Children.Add(Bar(ordered > 0 ? (double)done / ordered : 0, allDone ? Good : Busy, 16));
                 // K2: the ore the stalled parts still lack (empty when nothing is short).
-                if (OrderBook.OreShortText.Length > 0)
+                if (book.OreShortText.Length > 0)
                     card.Children.Add(new TextBlock
                     {
-                        Text = Tr.T("orders.oreShort", OrderBook.OreShortText), FontSize = 15, Foreground = Bad,
+                        Text = Tr.T("orders.oreShort", book.OreShortText), FontSize = 15, Foreground = Bad,
                         TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 5, 0, 0),
                     });
                 foreach (var order in orders) card.Children.Add(OrderRow(order));
@@ -550,13 +634,14 @@ internal class PlannerScreen : ScreenView
         {
             try
             {
-                if (sign == 0) PlanStore.Remove(entry.Key);
+                if (shown is not { } plan) return;
+                if (sign == 0) plan.List.Remove(entry.Key);
                 else
                 {
                     var (shift, ctrl, alt) = GPick.Modifiers();
-                    PlanStore.Change(entry.Key, sign * PlanLimits.Step(entry.Armor, shift, ctrl, alt));
+                    plan.List.Change(entry.Key, sign * PlanLimits.Step(entry.Armor, shift, ctrl, alt));
                 }
-                PlanService.Refresh(); // the checks follow the new list (quick clicks: one check)
+                plan.Refresh(); // the checks follow the new list (quick clicks: one check)
                 lastDrawn = null;
                 Dispatcher.UIThread.Post(Redraw, DispatcherPriority.Background); // the row is rebuilt after its click, not inside it
             }

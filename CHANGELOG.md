@@ -2,7 +2,24 @@
 
 Version scheme: STAGE.FEATURE.FIX.BUILD (0.1 = game alpha).
 
-## 0.1.1.0 (not released yet, branch `blueprint`)
+## Unreleased
+- **Before you update:** let running orders finish. Lists and orders saved with an older version may not be carried over; then add the blueprint or blocks again and press Order missing.
+- Which grid: the planner works for the ship you sit in, else for the grid with the nearest crafter within 1 km (before: the grid with the most crafters anywhere in the world, so an order on a ship could go to a base on a planet). None in range: "no grid with crafters found within 1 km". The window's title shows the grid.
+- Grid selector at the top of the window: Auto (nearest: the ship's name), or one of your grids within 1 km with its distance and number of crafters, for example the big ship when a small one with a few crafters is parked on it. The selection also counts for the add key and blueprints, and goes back to Auto (with a message) when that grid is out of reach. It is saved with the world.
+- Every message starts with the grid's name, and the Blueprint Details box shows the grid the blueprint goes to ("Goes to: ..."), so you know where blocks and blueprints are added without opening the window.
+- Every grid has its own build list, blueprint and orders. All of them run at the same time and are saved with the world (one file per world; the files of 0.1.1.0 are still read).
+- After a load, orders go back to the grid they were placed on (found by name and place), not to the one with the most crafters, which could make queued parts twice.
+- Progress and "Ore missing" count only the grid with the orders and the grids linked to it by conveyor, not all your grids. A ship that docks with parts aboard is not taken for finished parts.
+- A grid that is destroyed takes its list and orders with it (10 seconds after it is gone); other grids keep theirs.
+- The Blueprint Details box no longer stops the frame on big blueprints: the blocks are counted on a worker thread, each block kind is named once (not once per block), and member lookups are cached (hub review of PR #42). Part names are looked up once per text type too (the Orders window names parts every few seconds).
+- The box's ore lists show at most 8 / 4 / 3 lines and "+N" for the rest (a modded ore list pushed the screenshots down).
+- A Workshop blueprint shows its title in the list and the messages ("UNSC INFINITY") instead of its id ("steam_ugc_3442183009"). Lists saved before keep the id until the blueprint is added again.
+- Reading a blueprint may take up to 2 minutes (before: 30 seconds, which a ship of about 260,000 blocks nearly reached).
+- On a multiplayer client the planner stays off: the keys say "LW Build Planner works in single player only" and the Blueprint Details box is not shown (before, they queued work that never ran).
+- In creative mode the Blueprint Details box says "Creative: blocks are free, shown for planning" above the numbers.
+- Version.Build.props matches the plugin version.
+
+## 0.1.1.0 (released 2026-11-22, PluginHub-SE2 PR #42)
 - **Whole blocks (M3).** An order never starts half a block. "Order missing": storage first covers whole blocks (most complex first), they leave the list at once; the rest is made smallest block first; short of ore, only the whole blocks the ore allows are made and the others wait in the list ("N wait for ore", red) instead of the order being blocked. A block leaves the list as soon as all its parts are handed to crafters; storage always counts as it is (parts taken for welding show up as missing again). Crafters get the parts in the order the blocks need them.
 - **A crafter that is removed during an order gives its queued parts back:** they wait again and the other crafters make them (before, the lines were closed and the blocks that had already left the list ended up short). Logged as "Crafter 'X' is gone, its parts wait for the other crafters again". After a load the parts queued before it are one line, so a removed crafter's share cannot be told; the manual says to press Order missing again.
 - Internal: the crafter calls and the HUD notification are typed game calls (no reflection for Crafting, TryEnqueueRecipe, the recipe lists and the notification); two non-public calls stay reflection.

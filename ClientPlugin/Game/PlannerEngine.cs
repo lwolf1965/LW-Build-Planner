@@ -34,6 +34,20 @@ internal static class PlannerEngine
 
     public static void Enqueue(Action<PlannerContext> action) => Pending.Enqueue(action);
 
+    /// <summary>
+    /// True when the world's game server runs in this process (single player, or the host): the only case the queued
+    /// actions ever run (OnUpdate). False on a multiplayer client and without a world: then the keys and the
+    /// Blueprint Details box stay away instead of queueing work that never runs (hub review of PR #42).
+    /// </summary>
+    public static bool LocalServer
+    {
+        get
+        {
+            try { return (Host?.Scene?.UserObject as GameCoreScene)?.GameServer != null; }
+            catch (Exception) { return false; }
+        }
+    }
+
     /// <summary>When the older-save dialog is due (Stopwatch seconds), or below 0 when none is.</summary>
     private static double olderSaveAt = -1;
     private static readonly Stopwatch Clock = Stopwatch.StartNew();
@@ -46,13 +60,11 @@ internal static class PlannerEngine
     {
         PlanSave.Detach(); // the old world's list is never written into the new world's file
         HudNotify.Forget(); // the old world's HUD is gone; the new one is remembered when a terminal opens
-        OrderBook.ForgetWorld();
+        GridPlans.Clear();
         GameLanguage.Refresh(); // messages of this world in the game's language
-        PlanStore.Clear();
         PlanStore.Offered = null;
-        PlanService.LastView = null;
-        PluginLog.Info("New world session: build list, check and orders reset.");
-        PlanSave.Attach(world); // this world's saved build list
+        PluginLog.Info("New world session: build lists, checks and orders reset.");
+        PlanSave.Attach(world); // this world's saved build lists and orders
     }
 
     public static void OnUpdate(Session session, bool updateLifetime)
@@ -76,7 +88,7 @@ internal static class PlannerEngine
 
             // Idle frames (nothing queued, session already seen) stop here, before the player lookup.
             var probed = Probed.TryGetValue(session, out _);
-            if (probed && Pending.IsEmpty && !OrderBook.TickDue) return;
+            if (probed && Pending.IsEmpty && !GridPlans.TickDue) return;
 
             var players = client.OwnedSession?.SessionComponents?.TryGet<ClientPlayersSessionComponent>();
             if (players == null || !players.LocalPlayerIdentity.IsValid()) return;
@@ -99,9 +111,9 @@ internal static class PlannerEngine
                     : "HUD: in-game UI not found at world load, notifications show after the first terminal.");
             }
 
-            if (OrderBook.TickDue)
+            if (GridPlans.TickDue)
             {
-                try { OrderBook.Tick(context); }
+                try { GridPlans.Tick(context); }
                 catch (Exception e) { PluginLog.Error("Order tick failed: " + e); }
             }
 

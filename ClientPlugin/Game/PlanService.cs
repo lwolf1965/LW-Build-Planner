@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using ClientPlugin.Policy;
+using Keen.Game2.Simulation.GameSystems.Player;
 using Keen.Game2.Simulation.WorldObjects.CubeGrids;
 using Keen.Game2.Simulation.WorldObjects.Items;
+using Keen.VRage.Core;
 
 namespace ClientPlugin.Game;
 
@@ -24,7 +26,6 @@ internal sealed class PartLine
 /// <summary>Result of the last check; replaced as a whole.</summary>
 internal sealed class PlanView
 {
-    public string Grid = "";
     public bool CanBuild;
     public List<PartLine> Parts = new();
     public List<PlanAlert> Alerts = new();
@@ -43,6 +44,8 @@ internal sealed class PlanView
 /// <summary>A blueprint checked for the Blueprint Details screen (PlanService.Preview).</summary>
 internal sealed class BlueprintCheck
 {
+    /// <summary>The grid the numbers are for and the blueprint would go to; null when none is in range.</summary>
+    public string Grid;
     public bool CanBuild;
     /// <summary>Ore the whole blueprint needs from scratch, biggest first.</summary>
     public List<(string Name, long Amount)> OreCost = new();
@@ -54,6 +57,8 @@ internal sealed class BlueprintCheck
     public List<(string Name, long Amount)> AllShort = new();
     public List<string> Errors = new();
     public List<string> Warnings = new();
+    /// <summary>The player is in creative mode: blocks are free, the numbers are for planning only (Lone 2026-11-22).</summary>
+    public bool Creative;
 }
 
 /// <summary>What a check should do after counting.</summary>
@@ -69,30 +74,10 @@ internal enum OrderMode
 
 /// <summary>
 /// Check and order, on the game thread (always through PlannerEngine.Enqueue).
-/// One grid only: the grid the running orders are on, else the grid with the most usable crafters.
+/// For one grid's plan (GridPlan): its list, its orders, its crafters and the storage they reach.
 /// </summary>
 internal static class PlanService
 {
-    /// <summary>Last check, for the screen. Null before the first check.</summary>
-    public static volatile PlanView LastView;
-
-    private static int refreshQueued;
-
-    /// <summary>
-    /// The list changed (any thread): the window's check follows it. Quick changes (clicks on [-] / [+]) give one check,
-    /// not one each: while a re-check waits in the queue no other is added, and it reads the list when it runs.
-    /// Logged in one line (the full check is logged for the Check button, the window opening and every order).
-    /// </summary>
-    public static void Refresh()
-    {
-        if (Interlocked.Exchange(ref refreshQueued, 1) == 1) return;
-        PlannerEngine.Enqueue(c =>
-        {
-            Interlocked.Exchange(ref refreshQueued, 0);
-            Check(c, OrderMode.None, quiet: true);
-        });
-    }
-
     /// <summary>The parts the given lines need (block cost x count).</summary>
     private static Dictionary<ItemDefinition, long> Wanted(IEnumerable<PlannedEntry> lines)
     {
@@ -116,10 +101,10 @@ internal static class PlanService
     /// Returns the plan and its line keys ("L0", "L1" ...) to the list lines.
     /// </summary>
     private static (BlockPlan Plan, Dictionary<string, (PlannedEntry Entry, BlockLine Line)> Lines) BlockPlanFor(
-        IReadOnlyList<PlannedEntry> plan, PlanReport report, OrderLedger ledger, bool onlyMissing, bool orderWhatFits)
+        GridPlan target, IReadOnlyList<PlannedEntry> plan, PlanReport report, OrderLedger ledger, bool onlyMissing, bool orderWhatFits)
     {
-        var pending = OrderBook.PendingBlocks();
-        var pendingParts = OrderBook.PendingParts();
+        var pending = target.Orders.PendingBlocks();
+        var pendingParts = target.Orders.PendingParts();
         var lines = new Dictionary<string, (PlannedEntry Entry, BlockLine Line)>();
         foreach (var entry in plan)
         {
@@ -136,7 +121,7 @@ internal static class PlanService
             {
                 Key = key, Name = entry.Name, Count = count, Project = entry.Project ? "bp" : null, Parts = parts,
                 // A started blueprint's next rounds: from ore only, storage parts are its earlier rounds' (Lone 2026-11-20).
-                NoStock = entry.Project && PlanStore.ProjectStarted,
+                NoStock = entry.Project && target.List.ProjectStarted,
                 // Complex = costs more ore from scratch: storage covers those blocks first.
                 Complexity = RecipeTree.Resolve(parts, new Dictionary<string, long>(), report.Recipes).RawShortage.Values.Sum(),
             });
@@ -158,12 +143,21 @@ internal static class PlanService
         return (blocks, lines);
     }
 
-    /// <summary>The grid the orders go to: the one with running orders, else the one with the most crafters.</summary>
-    private static GridStock OrderGrid(IReadOnlyDictionary<CubeGridComponent, GridStock> grids)
+    private static bool creativeWarned;
+
+    /// <summary>Creative for this player (whole world or this player only), as the game's GameModeSessionComponent says.</summary>
+    private static bool IsCreative(PlannerContext context)
     {
-        GridStock grid = null;
-        if (OrderBook.Grid != null) grids.TryGetValue(OrderBook.Grid, out grid);
-        return grid ?? grids.Values.Where(g => g.Makers.Count > 0).OrderByDescending(g => g.Makers.Count).FirstOrDefault();
+        try { return context.Session?.SessionComponents?.TryGet<GameModeSessionComponent>()?.IsCreative(context.Player) == true; }
+        catch (Exception e)
+        {
+            if (!creativeWarned)
+            {
+                creativeWarned = true;
+                PluginLog.Warn("Creative mode check not available, the Blueprint Details box shows no creative line: " + e.Message);
+            }
+            return false;
+        }
     }
 
     /// <summary>
@@ -173,23 +167,24 @@ internal static class PlanService
     /// </summary>
     public static BlueprintCheck Preview(PlannerContext context, IReadOnlyCollection<PlannedEntry> lines)
     {
-        var result = new BlueprintCheck();
+        var result = new BlueprintCheck { Creative = IsCreative(context) };
         var wanted = Wanted(lines);
+        var target = GridPlans.Select(context); // the nearest grid, the one "Add to Build Planner" adds to
         var grids = StockScan.Run(context);
-        var grid = OrderGrid(grids);
-        if (grid == null)
+        if (target == null || !grids.TryGetValue(target.Grid, out var grid))
         {
-            result.Errors.Add(Tr.T("hud.noCrafterAny"));
+            result.Errors.Add(Tr.T("hud.noGridNear"));
             return result;
         }
         PlanReport.LogDetails = false; // the summary line below says what matters
         PlanReport report;
         try
         {
-            report = PlanReport.Build(grid, wanted, OrderBook.LedgerForCheck, OrderBook.ItemsForCheck,
+            report = PlanReport.Build(grid, wanted, target.Orders.LedgerForCheck, target.Orders.ItemsForCheck,
                 grids.Values.Where(g => !ReferenceEquals(g, grid)).ToList(), onlyMissing: true);
         }
         finally { PlanReport.LogDetails = true; }
+        result.Grid = target.Name;
         result.CanBuild = report.CanBuild;
         var full = RecipeTree.Resolve(report.Wanted, new Dictionary<string, long>(), report.Recipes);
         try
@@ -210,7 +205,7 @@ internal static class PlanService
             PlanReport all;
             try
             {
-                all = PlanReport.Build(grid, wanted, OrderBook.LedgerForCheck, OrderBook.ItemsForCheck,
+                all = PlanReport.Build(grid, wanted, target.Orders.LedgerForCheck, target.Orders.ItemsForCheck,
                     grids.Values.Where(g => !ReferenceEquals(g, grid)).ToList(), onlyMissing: false);
             }
             finally { PlanReport.LogDetails = true; }
@@ -231,19 +226,19 @@ internal static class PlanService
     /// "Order all" is blocked: says in the window whether "Order missing" (storage used first) would still work, as the
     /// Build Planner box in the Blueprint Details screen does.
     /// </summary>
-    private static void NoteMissing(PlanView view, GridStock grid, Dictionary<CubeGridComponent, GridStock> grids,
+    private static void NoteMissing(GridPlan target, PlanView view, GridStock grid, Dictionary<CubeGridComponent, GridStock> grids,
         Dictionary<ItemDefinition, long> wanted, OrderLedger ledger, bool quiet, BlockPlan blocks)
     {
         var details = PlanReport.LogDetails;
         PlanReport.LogDetails = false; // same stock as the main check, already logged
         try
         {
-            var missing = PlanReport.Build(grid, wanted, ledger, OrderBook.ItemsForCheck,
+            var missing = PlanReport.Build(grid, wanted, ledger, target.Orders.ItemsForCheck,
                 grids.Values.Where(g => !ReferenceEquals(g, grid)).ToList(), true);
             var firstError = missing.Alerts.FirstOrDefault(a => a.Level == AlertLevel.Error)?.Text;
             // A started blueprint's next rounds are made from ore only (BlockLine.NoStock): its ore shortage comes from
             // the block plan, not from the parts check that counts storage (Lone 2026-11-20: two different iron numbers).
-            if (PlanStore.ProjectStarted && blocks != null && blocks.ProjectWaiting.TryGetValue("bp", out var bpOre) && bpOre.Count > 0)
+            if (target.List.ProjectStarted && blocks != null && blocks.ProjectWaiting.TryGetValue("bp", out var bpOre) && bpOre.Count > 0)
             {
                 var top = bpOre.OrderByDescending(o => o.Value).First();
                 firstError = Tr.T("alert.ore", missing.NameOf(top.Key), top.Value.ToString("N0"));
@@ -256,7 +251,7 @@ internal static class PlanService
                 : missing.CanBuild ? Tr.T("problems.missingOk", missing.Need.Count)
                 : oreOnly && some ? Tr.T("problems.missingSome", blocks.CraftBlocks + blocks.StockBlocks, blocks.StockBlocks, blocks.WaitingBlocks)
                 : Tr.T("problems.missingBlocked", firstError ?? "?");
-            if (PlanStore.ProjectStarted && blocks != null && blocks.ProjectWaiting.ContainsKey("bp"))
+            if (target.List.ProjectStarted && blocks != null && blocks.ProjectWaiting.ContainsKey("bp"))
             {
                 // Started blueprint short of ore: storage parts do not count for it, so the parts check above does not
                 // decide; the block plan does.
@@ -277,46 +272,45 @@ internal static class PlanService
     /// </summary>
     /// orderWhatFits: the blueprint's "Order what fits" button: with "Order missing", a blueprint short of ore is made as
     /// far as the ore goes (whole blocks) instead of waiting as a whole; the rest of it stays in the list.
-    public static void Check(PlannerContext context, OrderMode mode, bool quiet = false, bool orderWhatFits = false)
+    public static void Check(GridPlan target, PlannerContext context, OrderMode mode, bool quiet = false, bool orderWhatFits = false)
     {
         PlanReport.LogDetails = !quiet;
-        try { CheckLogged(context, mode, quiet, orderWhatFits); }
+        try { CheckLogged(target, context, mode, quiet, orderWhatFits); }
         finally { PlanReport.LogDetails = true; }
     }
 
-    private static void CheckLogged(PlannerContext context, OrderMode mode, bool quiet, bool orderWhatFits)
+    private static void CheckLogged(GridPlan target, PlannerContext context, OrderMode mode, bool quiet, bool orderWhatFits)
     {
-        var plan = PlanStore.Snapshot();
+        var plan = target.List.Snapshot();
         var wanted = Wanted(plan);
 
         var grids = StockScan.Run(context);
-        var grid = OrderGrid(grids);
-        if (grid == null)
+        if (target.Grid == null || !grids.TryGetValue(target.Grid, out var grid))
         {
-            LastView = new PlanView { Alerts = { new PlanAlert { Level = AlertLevel.Error, Text = "No crafter found on any grid you own." } } };
-            if (mode != OrderMode.None) PlanStore.Say(Tr.T("hud.noCrafterAny"));
+            target.LastView = new PlanView { Alerts = { new PlanAlert { Level = AlertLevel.Error, Text = Tr.T("hud.gridGone", target.Name) } } };
+            if (mode != OrderMode.None) PlanStore.Say(Tr.T("hud.gridGone", target.Name));
             return;
         }
 
         // The window always shows the check for "order all" (the bigger order); "order missing" is checked when pressed.
-        var ledger = OrderBook.LedgerForCheck;
+        var ledger = target.Orders.LedgerForCheck;
         // Blocks ordered and not done are not made again: without this the window's check counted their ore twice
         // (once for the running orders, once for the list) and showed a false ore deficit while they were crafted.
-        var report = PlanReport.Build(grid, wanted, ledger, OrderBook.ItemsForCheck,
-            grids.Values.Where(g => !ReferenceEquals(g, grid)).ToList(), mode == OrderMode.Missing, OrderBook.PendingParts());
+        var report = PlanReport.Build(grid, wanted, ledger, target.Orders.ItemsForCheck,
+            grids.Values.Where(g => !ReferenceEquals(g, grid)).ToList(), mode == OrderMode.Missing, target.Orders.PendingParts());
         var view = new PlanView { CanBuild = report.CanBuild, Alerts = report.Alerts };
         BlockPlan blocks = null;
         Dictionary<string, (PlannedEntry Entry, BlockLine Line)> blockLines = null;
         if (plan.Count > 0)
             try
             {
-                (blocks, blockLines) = BlockPlanFor(plan, report, ledger, mode != OrderMode.All, orderWhatFits);
+                (blocks, blockLines) = BlockPlanFor(target, plan, report, ledger, mode != OrderMode.All, orderWhatFits);
                 foreach (var (key, count) in blocks.Waiting) view.WaitingLines[blockLines[key].Entry.Key] = count;
                 if (blocks.ProjectWaiting.TryGetValue("bp", out var projectOre))
                 {
                     view.ProjectShort = OreText(report, projectOre);
                     // What its "Order what fits" button would make now.
-                    var (fits, fitLines) = BlockPlanFor(plan, report, ledger, true, true);
+                    var (fits, fitLines) = BlockPlanFor(target, plan, report, ledger, true, true);
                     view.ProjectFits = fits.Craft.Where(g => fitLines[g.Key].Entry.Project).Sum(g => g.Count)
                                        + fits.FromStock.Where(f => fitLines[f.Key].Entry.Project).Sum(f => f.Value);
                     // Its lines show only what that button would leave waiting (Lone 2026-11-20: not all red).
@@ -337,8 +331,8 @@ internal static class PlanService
                 Missing = ledger.Missing(want.Key, want.Value, stock),
             });
         }
-        if (mode == OrderMode.None && !report.CanBuild && plan.Count > 0) NoteMissing(view, grid, grids, wanted, ledger, quiet, blocks);
-        LastView = view;
+        if (mode == OrderMode.None && !report.CanBuild && plan.Count > 0) NoteMissing(target, view, grid, grids, wanted, ledger, quiet, blocks);
+        target.LastView = view;
 
         if (quiet)
             PluginLog.Info($"Plan check (list changed): {plan.Count} list line(s), {plan.Sum(p => p.Count)} block(s), can build = {report.CanBuild}, "
@@ -354,7 +348,7 @@ internal static class PlanService
 
         if (plan.Count == 0)
         {
-            PlanStore.Say(Tr.T("hud.emptyList"));
+            target.Say(Tr.T("hud.emptyList"));
             return;
         }
         // "Order missing" short of ore only: it makes the whole blocks the ore allows (M3); every other error blocks.
@@ -362,36 +356,36 @@ internal static class PlanService
         if (errors.Count > 0 || blocks == null)
         {
             if (errors.Count == 0) errors = report.Alerts.Where(a => a.Level == AlertLevel.Error).ToList();
-            PlanStore.Say(Tr.T("hud.cannotOrder", Math.Max(1, errors.Count)));
-            foreach (var error in errors.Take(2)) PlanStore.Say(error.Text);
+            target.Say(Tr.T("hud.cannotOrder", Math.Max(1, errors.Count)));
+            foreach (var error in errors.Take(2)) target.Say(error.Text);
             return;
         }
         var shortOre = blocks.ProjectWaiting.TryGetValue("bp", out var projectShort) ? projectShort : blocks.WaitShortage;
         if (blocks.CraftBlocks + blocks.StockBlocks == 0)
         {
             // Nothing to make now: all ordered already, in storage, or waiting for ore.
-            PlanStore.Say(blocks.WaitingBlocks > 0 ? Tr.T("hud.nothingFits", OreText(report, shortOre)) : Tr.T("hud.haveAll"));
+            target.Say(blocks.WaitingBlocks > 0 ? Tr.T("hud.nothingFits", OreText(report, shortOre)) : Tr.T("hud.haveAll"));
             return;
         }
 
         // Biggest first, so the HUD shows what the order really is (2026-11-20: "6 Compressor, 61 Electronic Parts..."
         // hid 2,742 Steel Plate).
         var made = string.Join(", ", blocks.Make.OrderByDescending(n => n.Value).ThenBy(n => report.NameOf(n.Key)).Take(4).Select(n => $"{n.Value:N0} {report.NameOf(n.Key)}"));
-        OrderBook.Commit(context, report, blocks, blockLines, mode);
+        target.Orders.Commit(context, report, blocks, blockLines, mode);
         // M3: blocks covered by storage left the list at once; the others leave as their parts are handed to crafters
         // (OrderBook.Process). Blocks waiting for ore stay in the list for the next "Order missing".
         if (blocks.WaitingBlocks > 0)
-            PlanStore.Say(Tr.T("hud.orderedSome", blocks.CraftBlocks + blocks.StockBlocks,
+            target.Say(Tr.T("hud.orderedSome", blocks.CraftBlocks + blocks.StockBlocks,
                 blocks.CraftBlocks + blocks.StockBlocks + blocks.WaitingBlocks, blocks.WaitingBlocks, OreText(report, shortOre)));
         else if (blocks.CraftBlocks > 0)
-            PlanStore.Say(Tr.T("hud.ordered", made + (blocks.Make.Count > 4 ? ", ..." : "")));
-        if (blocks.StockBlocks > 0) PlanStore.Say(Tr.T("hud.fromStock", blocks.StockBlocks));
+            target.Say(Tr.T("hud.ordered", made + (blocks.Make.Count > 4 ? ", ..." : "")));
+        if (blocks.StockBlocks > 0) target.Say(Tr.T("hud.fromStock", blocks.StockBlocks));
         if (blocks.ProjectWaiting.ContainsKey("bp"))
-            PlanStore.Say(Tr.T("hud.bpWaits", PlanStore.ProjectName ?? "?", OreText(report, blocks.ProjectWaiting["bp"])));
+            target.Say(Tr.T("hud.bpWaits", target.List.ProjectName ?? "?", OreText(report, blocks.ProjectWaiting["bp"])));
         try { report.LogResources($"order {mode}, parts to make", RecipeTree.Resolve(blocks.Make, report.TreeStock, report.Recipes), report.TreeStock); }
         catch (Exception e) { PluginLog.Warn("Order: resource log failed: " + e.Message); }
         PluginLog.Info($"Order {mode}{(orderWhatFits ? " (blueprint: what fits)" : "")}: {blocks.CraftBlocks} block(s) to make, {blocks.StockBlocks} from storage, {blocks.WaitingBlocks} waiting"
                        + (blocks.WaitingBlocks > 0 ? $" (short: {OreText(report, shortOre)})" : "") + $"; parts to make: {made}");
-        Check(context, OrderMode.None); // refresh the view
+        Check(target, context, OrderMode.None); // refresh the view
     }
 }

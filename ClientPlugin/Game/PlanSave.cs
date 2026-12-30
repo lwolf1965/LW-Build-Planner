@@ -14,14 +14,15 @@ using Keen.VRage.Library.Utils;
 namespace ClientPlugin.Game;
 
 /// <summary>
-/// Keeps the build list of each world across save and restart: one small file per world in the plugin's own folder
-/// under the game's user-data folder (Singleton&lt;VRageCore&gt;.Instance.AppDataPath\LwBuildPlanner\Worlds), named after
-/// the world's save id (WorldSessionComponent.SaveContainerId). Written when the game saves the world (every kind of
-/// save, see WorldSavePatch), so the file always belongs to the save the world goes back to: after "exit without saving"
-/// or a crash the list is the one of the last save, not one with changes the world never saw. An empty list leaves no
-/// file (an old one is removed). Read when a world loads. Save as / a new world's first save get their own file.
-/// The running orders go to a second file next to it ("&lt;id&gt;.orders.txt", Policy/OrderFile) and go on after a load
-/// (Lone 2026-11-20); no orders: no file.
+/// Keeps the build lists and running orders of each world's grids across save and restart: one small file per world in
+/// the plugin's own folder under the game's user-data folder (Singleton&lt;VRageCore&gt;.Instance.AppDataPath
+/// \LwBuildPlanner\Worlds), named after the world's save id (WorldSessionComponent.SaveContainerId), one section per grid
+/// (Policy/GridFile). Written when the game saves the world (every kind of save, see WorldSavePatch), so the file always
+/// belongs to the save the world goes back to: after "exit without saving" or a crash the lists are the ones of the last
+/// save, not ones with changes the world never saw. The grid selected in the window is kept too. Nothing listed, ordered or selected leaves no file (an old one is removed).
+/// Read when a world loads. Save as / a new world's first save get their own file.
+/// Versions up to 0.1.1.0 kept one list, and the orders in a second file ("&lt;id&gt;.orders.txt"): both are still read, and
+/// the second file is removed at the next save, when its orders are in the first.
 /// Blocks are found again by their definition Guid (DefinitionManager.TryGetDefinition); a block the game no longer
 /// knows (mod removed) is dropped with a log line. Any file error is logged and never stops the game.
 /// </summary>
@@ -33,7 +34,6 @@ internal static class PlanSave
     // What the file holds now (null: no file), so an autosave with an unchanged list writes nothing.
     private static string writtenPath;
     private static string writtenText;
-    private static string writtenOrders;
 
     /// <summary>A list line's key as the files write it: the picked definition's Guid (a blueprint line's composite).</summary>
     public static string KeyText(object key) => ((key as ProjectKey)?.Composite ?? key as Definition)?.Guid.ToString();
@@ -45,7 +45,8 @@ internal static class PlanSave
         catch { return 0; }
     }
 
-    private static string OrdersPath(string listPath) => Path.ChangeExtension(listPath, ".orders.txt");
+    /// <summary>The orders file of version 0.1.1.0.</summary>
+    private static string OldOrdersPath(string listPath) => Path.ChangeExtension(listPath, ".orders.txt");
 
     private static string Folder => Path.Combine(Singleton<VRageCore>.Instance.AppDataPath, "LwBuildPlanner", "Worlds");
 
@@ -55,13 +56,9 @@ internal static class PlanSave
         lock (Gate) world = null;
     }
 
-    /// <summary>Game thread, right after a world loaded (the list is already empty): reads that world's list.</summary>
+    /// <summary>Game thread, right after a world loaded (GridPlans is already empty): reads that world's lists and orders.</summary>
     public static void Attach(WorldSessionComponent loaded)
     {
-        var restored = 0;
-        var dropped = 0;
-        string project = null;
-        var started = false;
         try
         {
             var path = PathOf(loaded);
@@ -71,57 +68,86 @@ internal static class PlanSave
                 writtenPath = path;
                 writtenText = text;
             }
-            if (text != null)
-            {
-                var manager = Singleton<DefinitionManager>.Instance;
-                var lines = PlanFile.Read(text, out project, out started, out var savedAt);
-                // An older save of this world (autosave slot, backup, a reload after a disaster): the files are from the
-                // newest save. Say so and what to do (Lone 2026-11-20: "it warns the player and shows ways").
-                var now = GameTimeOf(loaded);
-                if (savedAt > 0 && now > 0 && now + TimeSpan.TicksPerMinute < savedAt)
-                {
-                    PluginLog.Info($"Build list: this save is older than the list file ({TimeSpan.FromTicks(savedAt - now):%h}h {TimeSpan.FromTicks(savedAt - now):%m}m of game time); a dialog asks the player once the world is on screen.");
-                    PlannerEngine.AskAboutOlderSave(); // a HUD line now is lost under the loading screen
-                }
-                foreach (var line in lines)
-                {
-                    if (!Guid.TryParse(line.Block, out var blockId) || !manager.TryGetDefinition(blockId, out CubeBlockDefinition block))
-                    {
-                        dropped++;
-                        PluginLog.Warn($"Build list: '{line.Name}' is not in the game any more (mod removed?), dropped.");
-                        continue;
-                    }
-                    Definition picked = block;
-                    if (line.Key != line.Block && Guid.TryParse(line.Key, out var keyId) && manager.TryGetDefinition(keyId, out Definition keyDefinition)) picked = keyDefinition;
-                    var armor = PlanStore.IsArmor(block);
-                    PlanStore.Restore(new PlannedEntry
-                    {
-                        // Blueprint project lines get their own key and no line limit (see PlanStore.SetProject).
-                        Key = line.Project ? new ProjectKey(picked) : picked, Block = block, Armor = armor, Project = line.Project,
-                        Name = string.IsNullOrWhiteSpace(line.Name) ? GPick.NameOf(block) : line.Name,
-                        Count = line.Project ? line.Count : Math.Min(line.Count, PlanLimits.Max(armor)),
-                    });
-                    restored++;
-                }
-            }
-            PlanStore.RestoreProject(project);
-            PlanStore.ProjectStarted = started && PlanStore.ProjectName != null;
-            if (PlanStore.ProjectName != null) PluginLog.Info($"Build list: blueprint project '{PlanStore.ProjectName}' restored.");
+            var sections = GridFile.Read(text, out var selected);
+            GridPlans.RestoreSelected(selected);
+            if (sections.Count == 1 && sections[0].Mark == null && sections[0].Orders == null && File.Exists(OldOrdersPath(path)))
+                sections[0].Orders = File.ReadAllText(OldOrdersPath(path));
+            long savedAt = 0;
+            foreach (var section in sections) savedAt = Math.Max(savedAt, Restore(section));
+            WarnIfOlder(loaded, savedAt);
             PluginLog.Info(path == null
-                ? "Build list: this world has no save id yet; the list is written from its first save on."
-                : $"Build list: {restored} line(s) restored{(dropped > 0 ? $", {dropped} dropped" : "")} ({Path.GetFileName(path)}).");
-            RestoreOrders(path);
+                ? "Build list: this world has no save id yet; the lists are written from its first save on."
+                : $"Build list: {sections.Count} grid(s) read ({Path.GetFileName(path)}).");
         }
         catch (Exception e)
         {
-            PluginLog.Warn("Build list: reading the saved list failed: " + e.Message);
+            PluginLog.Warn("Build list: reading the saved lists failed: " + e);
         }
         lock (Gate) world = new WeakReference<WorldSessionComponent>(loaded);
     }
 
     /// <summary>
+    /// An older save of this world (autosave slot, backup, a reload after a disaster): the file is from the newest save.
+    /// Says so and what to do (Lone 2026-11-20: "it warns the player and shows ways").
+    /// </summary>
+    private static void WarnIfOlder(WorldSessionComponent loaded, long savedAt)
+    {
+        var now = GameTimeOf(loaded);
+        if (savedAt <= 0 || now <= 0 || now + TimeSpan.TicksPerMinute >= savedAt) return;
+        PluginLog.Info($"Build list: this save is older than the list file ({TimeSpan.FromTicks(savedAt - now):%h}h {TimeSpan.FromTicks(savedAt - now):%m}m of game time); a dialog asks the player once the world is on screen.");
+        PlannerEngine.AskAboutOlderSave(); // a HUD line now is lost under the loading screen
+    }
+
+    /// <summary>One grid's list and orders become a plan. Returns the game time the list was saved at (0: unknown).</summary>
+    private static long Restore(GridSection section)
+    {
+        var plan = new GridPlan { Mark = section.Mark };
+        var manager = Singleton<DefinitionManager>.Instance;
+        var dropped = 0;
+        var lines = PlanFile.Read(section.List, out var project, out var started, out var savedAt);
+        foreach (var line in lines)
+        {
+            if (!Guid.TryParse(line.Block, out var blockId) || !manager.TryGetDefinition(blockId, out CubeBlockDefinition block))
+            {
+                dropped++;
+                PluginLog.Warn($"Build list: '{line.Name}' is not in the game any more (mod removed?), dropped.");
+                continue;
+            }
+            Definition picked = block;
+            if (line.Key != line.Block && Guid.TryParse(line.Key, out var keyId) && manager.TryGetDefinition(keyId, out Definition keyDefinition)) picked = keyDefinition;
+            var armor = PlanStore.IsArmor(block);
+            plan.List.Restore(new PlannedEntry
+            {
+                // Blueprint project lines get their own key and no line limit (see BuildList.SetProject).
+                Key = line.Project ? new ProjectKey(picked) : picked, Block = block, Armor = armor, Project = line.Project,
+                Name = string.IsNullOrWhiteSpace(line.Name) ? GPick.NameOf(block) : line.Name,
+                Count = line.Project ? line.Count : Math.Min(line.Count, PlanLimits.Max(armor)),
+            });
+        }
+        plan.List.RestoreProject(project);
+        plan.List.ProjectStarted = started && plan.List.ProjectName != null;
+        PluginLog.Info($"Build list of '{plan.Name}': {plan.List.Count} line(s) restored{(dropped > 0 ? $", {dropped} dropped" : "")}"
+                       + (plan.List.ProjectName != null ? $", blueprint '{plan.List.ProjectName}'" : "") + ".");
+        RestoreOrders(plan, OrderFile.Read(section.Orders));
+        if (plan.HasContent) GridPlans.Add(plan);
+        return savedAt;
+    }
+
+    /// <summary>The orders saved with the list go on (OrderBook.Restore).</summary>
+    private static void RestoreOrders(GridPlan plan, SavedOrders saved)
+    {
+        if (saved == null) return;
+        var manager = Singleton<DefinitionManager>.Instance;
+        var items = new Dictionary<string, ItemDefinition>();
+        foreach (var id in saved.Parts.Select(p => p.Item).Concat(saved.HandedOut.Keys).Concat(saved.Groups.SelectMany(g => g.Parts.Keys)).Distinct())
+            if (Guid.TryParse(id, out var itemId) && manager.TryGetDefinition(itemId, out ItemDefinition item)) items[id] = item;
+            else PluginLog.Warn($"Orders: part '{id}' is not in the game any more (mod removed?), dropped.");
+        plan.Orders.Restore(saved, plan.List.Snapshot(), items);
+    }
+
+    /// <summary>
     /// The game is saving this world (any thread; called by WorldSavePatch before the world's state is captured): the
-    /// list goes to the file of the save being written; an empty list removes the file. Unchanged: nothing is written.
+    /// lists and orders of all grids go to the file of the save being written; nothing to keep removes the file.
     /// Another session's save (not the attached world) is ignored. Never throws: a file error is logged only.
     /// </summary>
     public static void WorldSaving(WorldSessionComponent saving)
@@ -133,34 +159,26 @@ internal static class PlanSave
             {
                 var path = PathOf(current);
                 if (path == null) return; // no save id: nothing to name the file by
-                try { WriteOrders(path); }
-                catch (Exception e) { PluginLog.Warn("Orders: saving failed: " + e.Message); }
-                var entries = PlanStore.Snapshot();
-                if (entries.Count == 0)
+                var time = GameTimeOf(current);
+                var sections = GridPlans.All().Select(plan => SectionOf(plan, time)).Where(section => section != null).ToList();
+                var selected = GridPlans.SelectedMark;
+                if (sections.Count == 0 && selected == null)
                 {
                     if (File.Exists(path))
                     {
                         File.Delete(path);
-                        PluginLog.Info($"Build list: empty at the world save, {Path.GetFileName(path)} removed.");
+                        PluginLog.Info($"Build list: nothing listed or ordered at the world save, {Path.GetFileName(path)} removed.");
                     }
                     writtenPath = path;
                     writtenText = null;
-                    return;
                 }
-                var lines = entries.Select(e => new PlanLine
+                else
                 {
-                    Key = KeyText(e.Key) ?? e.Block.Guid.ToString(),
-                    Block = e.Block.Guid.ToString(), Count = e.Count, Name = e.Name, Project = e.Project,
-                });
-                var text = PlanFile.Write(lines, PlanStore.ProjectName, PlanStore.ProjectStarted, GameTimeOf(current));
-                if (path == writtenPath && text == writtenText && File.Exists(path)) return; // e.g. autosave, list unchanged
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                var temp = path + ".tmp";
-                File.WriteAllText(temp, text);
-                File.Move(temp, path, true); // replace in one step: a crash never leaves half a file
-                writtenPath = path;
-                writtenText = text;
-                PluginLog.Info($"Build list: {entries.Count} line(s) written with the world save ({Path.GetFileName(path)}).");
+                    var text = GridFile.Write(sections, selected);
+                    if (path != writtenPath || text != writtenText || !File.Exists(path)) Write(path, text, sections);
+                }
+                var old = OldOrdersPath(path);
+                if (File.Exists(old)) File.Delete(old); // its orders are in the new file
             }
             catch (Exception e)
             {
@@ -169,40 +187,29 @@ internal static class PlanSave
         }
     }
 
-    /// <summary>Game thread, after the list was read: the orders saved with the world go on (OrderBook.Restore).</summary>
-    private static void RestoreOrders(string listPath)
+    private static void Write(string path, string text, List<GridSection> sections)
     {
-        var path = listPath == null ? null : OrdersPath(listPath);
-        var text = path != null && File.Exists(path) ? File.ReadAllText(path) : null;
-        lock (Gate) writtenOrders = text;
-        var saved = OrderFile.Read(text);
-        if (saved == null) return;
-        var manager = Singleton<DefinitionManager>.Instance;
-        var items = new Dictionary<string, ItemDefinition>();
-        foreach (var id in saved.Parts.Select(p => p.Item).Concat(saved.HandedOut.Keys).Concat(saved.Groups.SelectMany(g => g.Parts.Keys)).Distinct())
-            if (Guid.TryParse(id, out var itemId) && manager.TryGetDefinition(itemId, out ItemDefinition item)) items[id] = item;
-            else PluginLog.Warn($"Orders: part '{id}' is not in the game any more (mod removed?), dropped.");
-        OrderBook.Restore(saved, PlanStore.Snapshot(), items);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var temp = path + ".tmp";
+        File.WriteAllText(temp, text);
+        File.Move(temp, path, true); // replace in one step: a crash never leaves half a file
+        writtenPath = path;
+        writtenText = text;
+        PluginLog.Info($"Build list: {sections.Count} grid(s), {sections.Count(s => s.Orders != null)} with orders, written with the world save ({Path.GetFileName(path)}).");
     }
 
-    /// <summary>Inside the lock: the orders file of this save (OrderBook.SavedText); no orders removes it.</summary>
-    private static void WriteOrders(string listPath)
+    /// <summary>What the file keeps of a plan; null when it has neither a list nor running orders.</summary>
+    private static GridSection SectionOf(GridPlan plan, long time)
     {
-        var path = OrdersPath(listPath);
-        var text = OrderBook.SavedText;
-        if (text == writtenOrders && File.Exists(path) == (text != null)) return;
-        if (text == null)
+        var entries = plan.List.Snapshot();
+        var orders = plan.Orders.SavedText;
+        if (entries.Count == 0 && orders == null) return null;
+        var lines = entries.Select(e => new PlanLine
         {
-            if (File.Exists(path)) File.Delete(path);
-        }
-        else
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path + ".tmp", text);
-            File.Move(path + ".tmp", path, true);
-            PluginLog.Info($"Orders: written with the world save ({Path.GetFileName(path)}).");
-        }
-        writtenOrders = text;
+            Key = KeyText(e.Key) ?? e.Block.Guid.ToString(),
+            Block = e.Block.Guid.ToString(), Count = e.Count, Name = e.Name, Project = e.Project,
+        });
+        return new GridSection { Mark = plan.Mark, List = PlanFile.Write(lines, plan.List.ProjectName, plan.List.ProjectStarted, time), Orders = orders };
     }
 
     private static string PathOf(WorldSessionComponent loaded)

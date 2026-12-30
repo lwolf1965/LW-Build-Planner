@@ -45,6 +45,11 @@ internal static class Hotkeys
             if (!pressed || KeyboardInputs.Control.IsActive(keyboard) != binding.Ctrl || KeyboardInputs.Shift.IsActive(keyboard) != binding.Shift
                 || KeyboardInputs.Alt.IsActive(keyboard) != binding.Alt) return;
             if (GPick.TerminalOpen) return; // the G menu's own hook takes it there
+            if (!PlannerEngine.LocalServer)
+            {
+                GPick.SaySinglePlayer();
+                return;
+            }
             Dispatcher.UIThread.Post(Screens.PlannerScreen.Open);
         }
         catch (Exception e)

@@ -19,6 +19,15 @@ public sealed class BlueprintKind<TKey>
 /// <summary>Names for the lines of a blueprint project.</summary>
 public static class BlueprintNames
 {
+    private const int TitleMax = 50;
+
+    /// <summary>A Workshop title as one short line: authors put line breaks and long texts in, the window's heading has one row.</summary>
+    public static string Title(string title)
+    {
+        var line = string.Join(" ", (title ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries));
+        return line.Length <= TitleMax ? line : line.Substring(0, TitleMax - 1).TrimEnd() + "…";
+    }
+
     /// <summary>
     /// The block size from a definition path such as "Vanilla\Blocks\Thrusters\Hydrogen\250\HydrogenThruster250_ServerComposition.def":
     /// the last folder made only of digits, in centimetres ("250" = 2.5 m). Null when the path has none.

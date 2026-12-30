@@ -407,6 +407,8 @@ Check(PlanFile.Read(PlanFile.Write(new[] { new PlanLine { Key = "k", Block = "b"
 Check(BlueprintNames.SizeOf(@"Vanilla\Blocks\Thrusters\Hydrogen\250\HydrogenThruster250_ServerComposition.def") == "2.5 m"
       && BlueprintNames.SizeOf(@"Vanilla\Blocks\GatlingTurret\600\GatlingTurret600_ServerComposition.def") == "6 m"
       && BlueprintNames.SizeOf(@"Vanilla\System\Grid\Grid_ServerComposite.def") == null, "blueprint: block size from the definition path");
+Check(BlueprintNames.Title(" UNSC\tINFINITY \n") == "UNSC INFINITY" && BlueprintNames.Title(new string('x', 50)).Length == 50
+      && BlueprintNames.Title(new string('x', 80)) is { Length: 50 } cutTitle && cutTitle.EndsWith('…'), "blueprint: a Workshop title is one line of at most 50 characters");
 var bpLines = BlueprintNames.Lines(new[]
 {
     new BlueprintKind<string> { Key = "t50", Name = "Hydrogen Thruster", Path = @"Blocks\Hydrogen\50\a.def", Count = 4 },
@@ -655,6 +657,51 @@ Check(loadLedger.Active && loadLedger.Waiting["Plate"] == 40 && loadLedger.Unass
     "orders load: waiting parts go on, queued parts wait for their crafters to be found");
 Check(loadLedger.Requeue("Plate") == 45 && loadLedger.Waiting["Plate"] == 85 && loadLedger.UnassignedItems().Count == 0,
     "orders load: queued parts that no crafter has any more wait for a crafter again (40 + 45)");
+
+// Which grid (Lone 2026-12-30: a base on a planet and a ship in space, both with crafters; nearest only, 1 km).
+GridOption<string> At(string grid, double metres, bool aboard = false) => new() { Grid = grid, Distance = metres, Aboard = aboard };
+Check(GridChoice.Pick(new[] { At("Base", 60000), At("Ship", 12) })?.Grid == "Ship", "grid choice: the ship next to the player, not the far base");
+Check(GridChoice.Pick(new[] { At("Base", 60000), At("Ship", 1001) }) == null, "grid choice: nothing within 1 km = no grid");
+Check(GridChoice.Pick(new[] { At("Base", 1000) })?.Grid == "Base", "grid choice: exactly 1 km still counts");
+Check(GridChoice.Pick(new[] { At("Base", 5), At("Ship", 40, true) })?.Grid == "Ship", "grid choice: docked in a hangar, the ship the player sits in wins");
+Check(GridChoice.Pick(Array.Empty<GridOption<string>>()) == null, "grid choice: no grids at all");
+Check(GridChoice.Auto(new[] { At("Dart", 4), new GridOption<string> { Grid = "Big ship", Distance = 40, Selected = true } })?.Grid == "Dart", "grid selector: Auto names the nearest also while another grid is selected");
+GridOption<string> Sel(string grid, double metres) => new() { Grid = grid, Distance = metres, Selected = true };
+Check(GridChoice.Pick(new[] { At("Dart", 4, true), Sel("Big ship", 40) })?.Grid == "Big ship", "grid choice: the selected grid wins over the nearest and over the ship the player sits in");
+Check(GridChoice.Pick(new[] { At("Dart", 4), Sel("Big ship", 1001) })?.Grid == "Dart", "grid choice: the selected grid out of range = nearest again");
+Check(string.Join(",", GridChoice.InRange(new[] { At("C", 900), At("Far", 1500), At("A", 4), At("B", 40) }).Select(o => o.Grid)) == "A,B,C", "grid selector: the grids within 1 km, nearest first");
+
+GridMark Mark(string name, double x) => new() { Name = name, X = x };
+Check(Mark("Ship", 0).FindIn(new[] { Mark("Base", 1), Mark("Ship", 90000) }) == 1, "grid found again: the only grid with the name, wherever it flew");
+Check(Mark("Ship", 100).FindIn(new[] { Mark("Ship", 5000), Mark("Ship", 101) }) == 1, "grid found again: two with the name, the one at the saved place");
+Check(Mark("Ship", 100).FindIn(new[] { Mark("Ship", 5000), Mark("Ship", 9000) }) == -1, "grid found again: two with the name, both far away = no guess");
+Check(Mark("Old name", 100).FindIn(new[] { Mark("Base", 3000), Mark("New name", 102) }) == 1, "grid found again: renamed, but at the saved place");
+Check(Mark("Gone", 100).FindIn(new[] { Mark("Base", 3000) }) == -1, "grid found again: a destroyed grid's orders go to no other grid");
+
+// One file, a section per grid.
+var gridList = PlanFile.Write(new[] { new PlanLine { Key = "k", Block = "b", Count = 3, Name = "Wall" } }, "Dart", true, 42);
+var gridText = GridFile.Write(new[]
+{
+    new GridSection { Mark = new GridMark { Name = "Big Dady", X = -1234567.25, Y = 2, Z = 3.5 }, List = gridList, Orders = orderText },
+    new GridSection { Mark = Mark("Ship", 7), List = PlanFile.Write(Array.Empty<PlanLine>()), Orders = orderText },
+    new GridSection { Mark = Mark("Miner", 8), List = gridList },
+});
+var gridBack = GridFile.Read(gridText);
+var selectedText = GridFile.Write(new[] { new GridSection { Mark = Mark("Dart", 7), List = gridList } }, Mark("Big ship", 40));
+var selectedBack = GridFile.Read(selectedText, out var selectedMark);
+Check(selectedMark is { Name: "Big ship", X: 40 } && selectedBack.Count == 1 && selectedBack[0].Mark.Name == "Dart" && selectedBack[0].List == gridList, "grids file: the selected grid is kept, also one without a job");
+Check(GridFile.Read(GridFile.Write(Array.Empty<GridSection>(), Mark("Big ship", 40)), out selectedMark).Count == 0 && selectedMark?.Name == "Big ship", "grids file: only a selection, no lists");
+GridFile.Read(gridText, out selectedMark);
+Check(selectedMark == null, "grids file: no selection = Auto");
+Check(gridBack.Count == 3 && gridBack[0].Mark is { Name: "Big Dady", X: -1234567.25, Z: 3.5 } && gridBack[0].List == gridList && gridBack[0].Orders == orderText,
+    "grids file: name, place, list and orders of a grid read back unchanged");
+Check(OrderFile.Read(gridBack[1].Orders)?.Parts.Count == 2 && PlanFile.Read(gridBack[1].List).Count == 0 && gridBack[2].Orders == null
+      && PlanFile.Read(gridBack[2].List, out var gridProject, out var gridStarted).Count == 1 && gridProject == "Dart" && gridStarted,
+    "grids file: orders without a list, a list without orders");
+Check(GridFile.Read(gridList) is { Count: 1 } oldFile && oldFile[0].Mark == null && PlanFile.Read(oldFile[0].List).Single().Count == 3,
+    "grids file: a 0.1.1.0 list file reads as one list without a grid");
+Check(GridFile.Read("").Count == 0 && GridFile.Read(GridFile.Write(new[] { new GridSection { List = gridList } })).Single().Mark == null,
+    "grids file: empty file = nothing; a list whose grid was not found yet stays without one");
 
 Console.WriteLine(fails == 0 ? "ALL PASSED" : fails + " FAILED");
 return fails == 0 ? 0 : 1;

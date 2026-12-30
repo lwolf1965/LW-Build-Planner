@@ -58,7 +58,7 @@ internal sealed class OrderLine
 }
 
 /// <summary>
-/// The running orders. Game thread only (called from PlannerEngine); the screen reads the Lines snapshot.
+/// The running orders of one grid (GridPlan.Orders). Game thread only (called from GridPlans); the screen reads the Lines snapshot.
 /// Every few seconds: parts that arrived in stock are taken off the order lines, and parts still waiting are queued
 /// on the crafters that are free (not crafting) right now, in batches (Dispatch.MaxBatchCrafts crafts per crafter), part
 /// by part in the order they were ordered. Every free crafter gets its own batch, so more crafters finish a big build
@@ -71,82 +71,88 @@ internal sealed class OrderLine
 /// Saved with the world (PlanSave, Lone 2026-11-20): after a load the orders go on by themselves; the game keeps the
 /// crafters' queues, the planner finds its queued parts in them again (Restore, then the first Process).
 /// </summary>
-internal static class OrderBook
+internal sealed class OrderBook
 {
+    /// <summary>The grid's plan these orders belong to.</summary>
+    private readonly GridPlan plan;
+
+    public OrderBook(GridPlan plan) => this.plan = plan;
+
     public const double TickSeconds = 5;
 
-    private static readonly OrderLedger Ledger = new();
-    private static readonly Dictionary<string, ItemDefinition> Items = new();
-    private static readonly Dictionary<object, int> CrafterIds = new(ReferenceEqualityComparer.Instance);
-    private static readonly Dictionary<int, string> CrafterNames = new();
-    private static readonly Dictionary<string, long> LastStock = new();
-    private static readonly Dictionary<string, double> LastProgress = new();
+    private readonly OrderLedger Ledger = new();
+    private readonly Dictionary<string, ItemDefinition> Items = new();
+    private readonly Dictionary<object, int> CrafterIds = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<int, string> CrafterNames = new();
+    private readonly Dictionary<string, long> LastStock = new();
+    private readonly Dictionary<string, double> LastProgress = new();
     /// <summary>When "Order progress" was last logged per part: at most every 30 s, plus the last arrival.</summary>
-    private static readonly Dictionary<string, double> ProgressLogged = new();
+    private readonly Dictionary<string, double> ProgressLogged = new();
     /// <summary>
     /// Batches queued per part since its last "Queued" log line: the log says it at the first batch, then at most once a
     /// minute and at the last batch (a 412-block order wrote 552 lines, one per batch, 2026-11-19).
     /// </summary>
-    private static readonly Dictionary<string, (int Batches, long Crafts, HashSet<int> Crafters)> QueuedSince = new();
-    private static readonly Dictionary<string, double> QueuedLogged = new();
+    private readonly Dictionary<string, (int Batches, long Crafts, HashSet<int> Crafters)> QueuedSince = new();
+    private readonly Dictionary<string, double> QueuedLogged = new();
     /// <summary>No arrivals and no crafter working on a part for this long: "no progress" (settings, default 60 s).</summary>
     public static double StuckSeconds => PlannerSettings.Current.NoProgressSeconds;
-    private static readonly Dictionary<string, string> Notes = new();
-    private static readonly HashSet<string> Told = new();
+    private readonly Dictionary<string, string> Notes = new();
+    private readonly HashSet<string> Told = new();
     private static readonly Stopwatch Clock = Stopwatch.StartNew();
-    private static HashSet<object> unlinked = new();
-    private static CubeGridComponent grid;
-    private static double lastTick;
-    private static bool wasActive;
+    private HashSet<object> unlinked = new();
+    /// <summary>The grids whose stock was counted at the last tick (this one and those linked to it).</summary>
+    private HashSet<CubeGridComponent> stockGrids;
+    private double lastTick;
+    private bool wasActive;
     private const string NoProgressNote = "no progress (ore or sub-parts missing?)";
     /// <summary>K2: the ore shortage is looked up at most this often while parts stall (it reads the recipes of the crafters).</summary>
     private const double OreShortEverySeconds = 10;
-    private static volatile string oreShortText = "";
-    private static string oreShortHud = "";
-    private static double oreShortAt = -100;
+    private volatile string oreShortText = "";
+    private string oreShortHud = "";
+    private double oreShortAt = -100;
     /// <summary>
     /// K2: the ore the stalled parts still lack, as the window words it ("Iron 12,000, Nickel 300 (+2)"), or "" when
     /// nothing is short (or no part stalls). The window shows it as a red line under the progress bar.
     /// </summary>
-    public static string OreShortText => oreShortText;
+    public string OreShortText => oreShortText;
     /// <summary>Crafters (ids) that were crafting at the last tick.</summary>
-    private static HashSet<int> crafting = new();
+    private HashSet<int> crafting = new();
     /// <summary>Crafters (ids) that hold a counted batch but do not craft: since when (seconds). Used to get a crafter back after a lost batch.</summary>
-    private static readonly Dictionary<int, double> IdleSince = new();
+    private readonly Dictionary<int, double> IdleSince = new();
     /// <summary>A crafter that holds a counted batch but has not crafted for this long gets a new batch anyway.</summary>
     public const double IdleReclaimSeconds = 30;
-    private static double startedAt = -1;
-    private static double finishedAt = -1;
-    /// <summary>Orders read back from the world's save: the grid and the crafters with the queued parts are found at the next tick.</summary>
-    private static bool restored;
+    private double startedAt = -1;
+    private double finishedAt = -1;
+    /// <summary>Orders read back from the world's save: the crafters with the queued parts are found at the next tick.</summary>
+    private bool restored;
 
     /// <summary>
     /// The button that ordered the blueprint project ("All" / "Missing"), null when no project block is on order. The
     /// window shows it next to the blueprint's name (Lone 2026-11-20). Safe to read from the UI thread.
     /// </summary>
-    public static volatile string ProjectOrderedWith;
+    public volatile string ProjectOrderedWith;
 
     /// <summary>The orders as the next world save writes them; null when nothing runs. Game thread writes, the save reads.</summary>
-    public static volatile string SavedText;
+    public volatile string SavedText;
 
     /// <summary>Snapshot for the screen; replaced as a whole, never changed in place.</summary>
-    public static volatile IReadOnlyList<OrderLine> Lines = Array.Empty<OrderLine>();
+    public volatile IReadOnlyList<OrderLine> Lines = Array.Empty<OrderLine>();
 
-    public static OrderLedger LedgerForCheck => Ledger;
+    public OrderLedger LedgerForCheck => Ledger;
 
     /// <summary>
     /// M3: the ordered blocks in hand-out order (smallest first). A block is done when all its parts are handed to
     /// crafters (Credit from storage + batches queued): it leaves the build list then and its parts are kept for it.
     /// </summary>
-    private static readonly List<OrderGroup> Groups = new();
+    private readonly List<OrderGroup> Groups = new();
     /// <summary>Parts handed out for the groups so far: storage credit + every batch queued.</summary>
-    private static readonly Dictionary<string, long> HandedOut = new();
+    private readonly Dictionary<string, long> HandedOut = new();
 
     /// <summary>
     /// Blocks ordered but not done yet, per list line (game thread). A new check leaves them out (they are ordered) and
     /// keeps their parts for them, so "Order missing" while orders run never orders or covers them twice.
     /// </summary>
-    public static Dictionary<object, int> PendingBlocks()
+    public Dictionary<object, int> PendingBlocks()
     {
         var pending = new Dictionary<object, int>(ReferenceEqualityComparer.Instance);
         foreach (var group in Groups.Where(g => g.Blocks.Count > g.Done))
@@ -155,7 +161,7 @@ internal static class OrderBook
     }
 
     /// <summary>The parts of the pending blocks (see PendingBlocks).</summary>
-    public static Dictionary<string, long> PendingParts()
+    public Dictionary<string, long> PendingParts()
     {
         var parts = new Dictionary<string, long>();
         foreach (var group in Groups.Where(g => g.Blocks.Count > g.Done))
@@ -163,13 +169,10 @@ internal static class OrderBook
                 parts[part.Key] = (parts.TryGetValue(part.Key, out var n) ? n : 0) + part.Value * (group.Blocks.Count - group.Done);
         return parts;
     }
-    public static IReadOnlyDictionary<string, ItemDefinition> ItemsForCheck => Items;
-
-    /// <summary>The grid the running orders belong to; a new order goes to the same grid while orders run.</summary>
-    public static CubeGridComponent Grid => Ledger.Active ? grid : null;
+    public IReadOnlyDictionary<string, ItemDefinition> ItemsForCheck => Items;
 
     /// <summary>"running 1:12" or "finished in 0:41" for the batch on the screen; "" when there is none. Safe to call from the UI thread.</summary>
-    public static string ElapsedLabel()
+    public string ElapsedLabel()
     {
         var start = startedAt;
         if (start < 0) return "";
@@ -179,17 +182,19 @@ internal static class OrderBook
         return Tr.T(end >= 0 ? "elapsed.finished" : "elapsed.running", text);
     }
 
-    public static bool TickDue => Ledger.Active && Clock.Elapsed.TotalSeconds - lastTick >= TickSeconds;
+    /// <summary>Nothing to do this time: due again after the usual wait.</summary>
+    public void SkipTick() => lastTick = Clock.Elapsed.TotalSeconds;
+
+    public bool TickDue => Ledger.Active && Clock.Elapsed.TotalSeconds - lastTick >= TickSeconds;
 
     /// <summary>
     /// Takes a checked block plan as an order (M3): blocks storage covers leave the list at once (their parts are kept
     /// for them), the blocks to make join the hand-out order, their parts wait for crafters; then queues what can be
     /// queued now. lines: the plan's line keys to the list lines and their parts per block.
     /// </summary>
-    public static void Commit(PlannerContext context, PlanReport report, BlockPlan blocks,
+    public void Commit(PlannerContext context, PlanReport report, BlockPlan blocks,
         IReadOnlyDictionary<string, (PlannedEntry Entry, BlockLine Line)> lines, OrderMode mode)
     {
-        grid = report.Grid.Grid;
         unlinked = report.Unlinked;
         foreach (var pair in report.Items) Items[pair.Key] = pair.Value;
         var now = Clock.Elapsed.TotalSeconds;
@@ -203,14 +208,15 @@ internal static class OrderBook
         foreach (var credit in blocks.Credit)
             HandedOut[credit.Key] = (HandedOut.TryGetValue(credit.Key, out var h) ? h : 0) + credit.Value;
         if (blocks.Craft.Any(g => lines[g.Key].Entry.Project) || blocks.FromStock.Keys.Any(k => lines[k].Entry.Project))
-            PlanStore.ProjectStarted = true;
+            plan.List.ProjectStarted = true;
         if (blocks.Craft.Any(g => lines[g.Key].Entry.Project)) ProjectOrderedWith = mode.ToString();
 
         Ledger.Commit(blocks.Make);
         Told.Clear();
         InputsOf.Clear(); // a new order reads the recipes again (crafters may have changed)
         foreach (var item in blocks.Make.Keys) LastProgress[item] = now;
-        Process(report.Grid, StockScan.Run(context).Values);
+        var grids = StockScan.Run(context);
+        Tick(grids.TryGetValue(report.Grid.Grid, out var scan) ? scan : report.Grid, grids);
     }
 
     /// <summary>
@@ -218,46 +224,47 @@ internal static class OrderBook
     /// the next check counts (Lone 2026-11-20: parts used for welding later simply show up as missing again). Says so
     /// when this finished the blueprint. Returns how many left.
     /// </summary>
-    private static int TakeOff(object entryKey, string name, IReadOnlyDictionary<string, long> parts, int count, string why)
+    private int TakeOff(object entryKey, string name, IReadOnlyDictionary<string, long> parts, int count, string why)
     {
-        var (taken, finished) = PlanStore.TakeBlocks(entryKey, count);
+        var (taken, finished) = plan.List.TakeBlocks(entryKey, count);
         if (taken <= 0) return 0;
         PluginLog.Info($"Build list: {taken} x '{name}' left the list ({why}).");
         if (finished != null)
         {
-            PlanStore.SayDone(Tr.T("hud.bpDone", finished));
+            SayDone(Tr.T("hud.bpDone", finished));
             PluginLog.Info($"Blueprint '{finished}': all its blocks are made or ordered.");
         }
         return taken;
     }
 
-    public static void Tick(PlannerContext context)
+    /// <summary>One pass (GridPlans.Tick). Returns true when the build list changed. scan: this grid; grids: all of the player's.</summary>
+    public bool Tick(GridStock scan, IReadOnlyDictionary<CubeGridComponent, GridStock> grids)
     {
         lastTick = Clock.Elapsed.TotalSeconds;
-        var grids = StockScan.Run(context);
-        // Orders read back from a save: they go to the grid with the most crafters (the one they were ordered on).
-        if (grid == null && restored)
-            grid = grids.Values.Where(g => g.Makers.Count > 0).OrderByDescending(g => g.Makers.Count).FirstOrDefault()?.Grid;
-        if (grid == null || !grids.TryGetValue(grid, out var scan))
-        {
-            if (Ledger.Active) PlanStore.Say(Tr.T("hud.gridGone"));
-            Reset();
-            return;
-        }
-        if (Process(scan, grids.Values)) PlanService.Check(context, OrderMode.None, quiet: true); // the list changed: refresh the view
+        return Process(scan, StockScan.LinkedTo(scan, grids, unlinked));
+    }
+
+    /// <summary>
+    /// The grid is not in the world: the orders go back to the state right after a load (parts in crafters' queues become
+    /// "queued before the load"), so they go on the same way when the grid is there again.
+    /// </summary>
+    public void Suspend()
+    {
+        var saved = OrderFile.Read(SavedText);
+        if (saved != null) Restore(saved, plan.List.Snapshot(), new Dictionary<string, ItemDefinition>(Items));
     }
 
     /// <summary>Stops queueing; what is already in the crafters keeps running.</summary>
-    public static void StopWaiting()
+    public void StopWaiting()
     {
         Ledger.StopWaiting();
         Notes.Clear();
         Publish();
-        PlanStore.Say(Tr.T("hud.waitingDropped"));
+        Say(Tr.T("hud.waitingDropped"));
     }
 
     /// <summary>Forgets all orders (the crafters keep what is in their queues).</summary>
-    public static void Reset()
+    public void Reset()
     {
         if (Ledger.Active) PluginLog.Info("Orders cleared.");
         // Blocks not done yet stay in the list (their parts were not all handed out); blocks that already left stay off it.
@@ -281,6 +288,7 @@ internal static class OrderBook
         restored = false;
         ProjectOrderedWith = null;
         SavedText = null;
+        stockGrids = null;
         startedAt = finishedAt = -1;
         crafting = new HashSet<int>();
         IdleSince.Clear();
@@ -288,7 +296,7 @@ internal static class OrderBook
     }
 
     /// <summary>The orders as text for the world save (PlanSave): pending blocks, parts handed out, the ledger.</summary>
-    private static void Remember()
+    private void Remember()
     {
         if (!Ledger.Active && Groups.All(g => g.Done >= g.Blocks.Count))
         {
@@ -327,7 +335,7 @@ internal static class OrderBook
     /// on. Groups find their list lines again by key; a line the list no longer has drops its group. Blocks the list
     /// no longer has (taken off just before the save) count as done. Items the game no longer knows are dropped.
     /// </summary>
-    public static void Restore(SavedOrders saved, IReadOnlyList<PlannedEntry> entries, IReadOnlyDictionary<string, ItemDefinition> items)
+    public void Restore(SavedOrders saved, IReadOnlyList<PlannedEntry> entries, IReadOnlyDictionary<string, ItemDefinition> items)
     {
         Reset();
         foreach (var pair in items) Items[pair.Key] = pair.Value;
@@ -352,7 +360,7 @@ internal static class OrderBook
         if (Groups.Any(g => g.EntryKey is ProjectKey && g.Done < g.Blocks.Count))
         {
             ProjectOrderedWith = saved.Mode == "All" ? "All" : "Missing";
-            PlanStore.ProjectStarted = true;
+            plan.List.ProjectStarted = true;
         }
         Remember();
         Publish();
@@ -362,21 +370,7 @@ internal static class OrderBook
                        + $"; queued in crafters: {string.Join(", ", Ledger.UnassignedItems().Select(NameOf))}.");
     }
 
-    /// <summary>
-    /// A new world was loaded: drop everything that points into the old one (orders, crafter and item lookups, the grid),
-    /// so nothing of it stays in memory and no order of the old world is tracked in the new one.
-    /// </summary>
-    public static void ForgetWorld()
-    {
-        Reset();
-        Items.Clear();
-        CrafterIds.Clear();
-        CrafterNames.Clear();
-        grid = null;
-        unlinked = new HashSet<object>();
-    }
-
-    private static int IdOf(Maker maker)
+    private int IdOf(Maker maker)
     {
         if (!CrafterIds.TryGetValue(maker.Entity, out var id))
             CrafterIds[maker.Entity] = id = CrafterIds.Count + 1;
@@ -385,7 +379,7 @@ internal static class OrderBook
     }
 
     /// <summary>One pass over the crafters. Returns true when the build list changed (blocks done, or all orders finished).</summary>
-    private static bool Process(GridStock scan, IEnumerable<GridStock> allGrids)
+    private bool Process(GridStock scan, IReadOnlyCollection<GridStock> linkedGrids)
     {
         GameLanguage.Refresh(); // messages of this tick in the language the player uses now
         var makers = scan.Makers.Where(m => !unlinked.Contains(m.Entity)).ToList();
@@ -400,18 +394,22 @@ internal static class OrderBook
             else if (!IdleSince.ContainsKey(id)) IdleSince[id] = now;
         }
 
-        // 1. Arrivals: any rise of an ordered part's stock (all storage and crafter outputs on the player's grids, so a
-        //    move by LW Cargo Manager changes nothing) is taken off the order lines. Parts taken out are ignored.
+        // 1. Arrivals: any rise of an ordered part's stock (all storage and crafter outputs on this grid and the grids
+        //    linked to it, so a move between containers changes nothing) is taken off the order lines. Parts taken out are
+        //    ignored. A grid that just docked or left brings or takes its own parts: stock is only noted anew then. A part
+        //    that a linked grid's planner makes too is not counted by stock (whose is it?); step 1b closes its line.
+        var regrouped = stockGrids != null && !stockGrids.SetEquals(linkedGrids.Select(g => g.Grid));
+        stockGrids = linkedGrids.Select(g => g.Grid).ToHashSet();
         var tracked = Ledger.QueuedLines.Select(q => q.Item).Distinct().ToList();
         foreach (var itemId in tracked)
         {
             if (!Items.TryGetValue(itemId, out var item)) continue;
             long stock = 0;
-            foreach (var store in allGrids.SelectMany(g => g.Stores))
+            foreach (var store in linkedGrids.SelectMany(g => g.Stores))
                 if (store.Items.TryGetValue(item, out var amount)) stock += (long)Math.Floor(amount);
             if (LastStock.TryGetValue(itemId, out var before) && stock != before)
             {
-                if (stock > before)
+                if (stock > before && !regrouped && !GridPlans.MadeElsewhere(plan, linkedGrids, itemId))
                 {
                     Ledger.Arrived(itemId, stock - before, idle);
                     LastProgress[itemId] = now;
@@ -489,11 +487,11 @@ internal static class OrderBook
         }
 
         // K2: when ore is what stalled them, the HUD says which ore and how much (once per shortage), else the old text.
-        UpdateOreShort(scan, allGrids, now, newlyStuck.Count > 0);
+        UpdateOreShort(scan, linkedGrids, now, newlyStuck.Count > 0);
         foreach (var itemId in newlyStuck)
         {
-            if (oreShortHud.Length == 0) PlanStore.Say(Tr.T("hud.noProgress", NameOf(itemId)));
-            else if (Told.Add("ore:" + oreShortHud)) PlanStore.Say(Tr.T("hud.oreShort", oreShortHud));
+            if (oreShortHud.Length == 0) Say(Tr.T("hud.noProgress", NameOf(itemId)));
+            else if (Told.Add("ore:" + oreShortHud)) Say(Tr.T("hud.oreShort", oreShortHud));
         }
 
         // 3. Waiting parts go to the free crafters in batches, oldest order first (see Policy/Dispatch.cs).
@@ -526,7 +524,7 @@ internal static class OrderBook
             if (able.Count == 0)
             {
                 Ledger.DropWaiting(itemId);
-                PlanStore.Say(Tr.T("hud.noCrafter", NameOf(itemId)));
+                Say(Tr.T("hud.noCrafter", NameOf(itemId)));
                 continue;
             }
             ableOf[itemId] = (able.Count, able[0].Maker.Machine);
@@ -565,7 +563,7 @@ internal static class OrderBook
             if (!LastStock.ContainsKey(job.Item))
             {
                 long stock = 0;
-                foreach (var store in allGrids.SelectMany(g => g.Stores))
+                foreach (var store in linkedGrids.SelectMany(g => g.Stores))
                     if (store.Items.TryGetValue(item, out var amount)) stock += (long)Math.Floor(amount);
                 LastStock[job.Item] = stock;
             }
@@ -592,7 +590,7 @@ internal static class OrderBook
             Notes[want.Item] = free.Any(id => want.Able.Contains(id)) ? "" : Tr.T("note.busy", count, machine);
             LastProgress[want.Item] = now;
             if (!free.Any(id => want.Able.Contains(id)) && Told.Add("busy:" + machine))
-                PlanStore.Say(Tr.T("hud.busy", count, machine, Ledger.Waiting[want.Item], NameOf(want.Item)));
+                Say(Tr.T("hud.busy", count, machine, Ledger.Waiting[want.Item], NameOf(want.Item)));
         }
 
         // M3: blocks whose parts are all handed out are done: they leave the list now, not when the crafters finish
@@ -615,13 +613,13 @@ internal static class OrderBook
         {
             // All orders are done: the crafters made every part. The blocks left the list as their parts were handed
             // out; the orders are removed. Stopped orders never get here (Reset clears wasActive).
-            PlanStore.SayDone(Tr.T(keepList ? "hud.doneKept" : "hud.done"));
+            SayDone(Tr.T(keepList ? "hud.doneKept" : "hud.done"));
             PluginLog.Info($"All orders done: {Groups.Sum(gr => gr.Done)} block(s) made, orders removed.");
             Reset();
             return true;
         }
         wasActive = Ledger.Active;
-        ExplainWaits(byId, allGrids);
+        ExplainWaits(byId, linkedGrids);
         Remember();
         Publish();
         return listChanged;
@@ -633,13 +631,13 @@ internal static class OrderBook
     /// recipe's inputs that storage lacks, ore named as ore; nothing lacking: earlier jobs in its queue come first.
     /// Its output full (cargo full, K4) comes before both: nothing else matters until there is room.
     /// </summary>
-    private static void ExplainWaits(Dictionary<int, Maker> byId, IEnumerable<GridStock> allGrids)
+    private void ExplainWaits(Dictionary<int, Maker> byId, IEnumerable<GridStock> linkedGrids)
     {
         WaitReasons.Clear();
         var lines = Ledger.QueuedLines.Where(q => !crafting.Contains(q.Crafter)).ToList();
         if (lines.Count == 0) return;
         var stock = new Dictionary<ItemDefinition, double>();
-        foreach (var store in allGrids.SelectMany(g => g.Stores))
+        foreach (var store in linkedGrids.SelectMany(g => g.Stores))
             foreach (var (item, amount) in store.Items)
                 stock[item] = stock.GetValueOrDefault(item) + amount;
         foreach (var (crafterId, itemId, _) in lines)
@@ -671,10 +669,10 @@ internal static class OrderBook
     }
 
     /// <summary>Storage the crafters reach, by item id (linked storage on the crafters' grid and on the other grids).</summary>
-    private static Dictionary<string, long> StockById(IEnumerable<GridStock> allGrids)
+    private Dictionary<string, long> StockById(IEnumerable<GridStock> linkedGrids)
     {
         var stock = new Dictionary<string, long>();
-        foreach (var store in allGrids.SelectMany(g => g.Stores).Where(s => !unlinked.Contains(s.BlockEntity)))
+        foreach (var store in linkedGrids.SelectMany(g => g.Stores).Where(s => !unlinked.Contains(s.BlockEntity)))
             foreach (var (item, amount) in store.Items)
             {
                 var id = PlanReport.Id(item);
@@ -688,7 +686,7 @@ internal static class OrderBook
     /// what storage holds; Policy/OreShort) for the HUD and the window. Not every tick: it reads the crafters' recipes.
     /// A failed lookup leaves the old text of "no progress" (never blocks anything).
     /// </summary>
-    private static void UpdateOreShort(GridStock scan, IEnumerable<GridStock> allGrids, double now, bool force)
+    private void UpdateOreShort(GridStock scan, IEnumerable<GridStock> linkedGrids, double now, bool force)
     {
         var stuck = Notes.Where(n => n.Value == NoProgressNote).Select(n => n.Key).Where(Items.ContainsKey).ToList();
         if (stuck.Count == 0)
@@ -707,7 +705,7 @@ internal static class OrderBook
             var probe = new PlanReport();
             var recipes = PlanReport.ReadRecipes(scan, stuck.Select(id => Items[id]), probe);
             foreach (var pair in probe.Items) Items[pair.Key] = pair.Value; // names of the ore
-            var shortage = OreShort.Of(running, StockById(allGrids), recipes);
+            var shortage = OreShort.Of(running, StockById(linkedGrids), recipes);
             var hud = OreShort.Format(shortage, NameOf, (name, amount) => Tr.T("ore.more", amount.ToString("N0"), name));
             var window = OreShort.Format(shortage, NameOf, (name, amount) => $"{name} {amount:N0}");
             if (window != oreShortText && window.Length > 0) PluginLog.Info("Ore short for running orders: " + window);
@@ -727,18 +725,18 @@ internal static class OrderBook
     /// tree (Policy/Dispatch.Held): they are handed out after it. The recipes are the ones the crafters here would use.
     /// </summary>
     /// <summary>Parts held back this tick -> the ordered part they come after (for the window's "next").</summary>
-    private static Dictionary<string, string> HeldNow = new();
+    private Dictionary<string, string> HeldNow = new();
 
     /// <summary>Why a crafter with a planner line is not crafting it (window detail), per crafter and part.</summary>
-    private static readonly Dictionary<(int Crafter, string Item), string> WaitReasons = new();
+    private readonly Dictionary<(int Crafter, string Item), string> WaitReasons = new();
 
     /// <summary>Queue reads that said a crafter no longer has its line's recipe, per crafter and part (see 1b in Process).</summary>
-    private static readonly Dictionary<(int Crafter, string Item), int> NotProducingSeen = new();
+    private readonly Dictionary<(int Crafter, string Item), int> NotProducingSeen = new();
 
     /// <summary>Recipe inputs per part, read once per order (reflection on every crafter is not done every tick).</summary>
-    private static readonly Dictionary<string, IReadOnlyCollection<string>> InputsOf = new();
+    private readonly Dictionary<string, IReadOnlyCollection<string>> InputsOf = new();
 
-    private static Dictionary<string, string> HeldParts(Dictionary<int, Maker> byId)
+    private Dictionary<string, string> HeldParts(Dictionary<int, Maker> byId)
     {
         var incoming = Ledger.IncomingAll().Keys.ToList();
         // An ordered part a crafter still has in its queue counts too, whatever the ledger says (a part counted as made
@@ -773,7 +771,7 @@ internal static class OrderBook
     /// when no crafter has the part in its queue any more (two reads in a row). None has it right after the load: the
     /// queue was lost, the parts are made again.
     /// </summary>
-    private static void FindQueuedAgain(Dictionary<int, Maker> byId)
+    private void FindQueuedAgain(Dictionary<int, Maker> byId)
     {
         restored = false;
         CrafterNames[OrderLedger.Unassigned] = Tr.T("detail.fromSave");
@@ -795,7 +793,7 @@ internal static class OrderBook
     }
 
     /// <summary>Crafters (ids) that have this part's recipe in their current job or queue.</summary>
-    private static List<int> HoldersOf(Dictionary<int, Maker> byId, string itemId)
+    private List<int> HoldersOf(Dictionary<int, Maker> byId, string itemId)
     {
         var holders = new List<int>();
         if (!Items.TryGetValue(itemId, out var item)) return holders;
@@ -807,9 +805,12 @@ internal static class OrderBook
         return holders;
     }
 
-    private static string NameOf(string itemId) => Items.TryGetValue(itemId, out var item) ? OrderJob.NameOf(item) : itemId;
+    private void Say(string message) => plan.Say(message);
+    private void SayDone(string message) => plan.SayDone(message);
 
-    private static void Publish()
+    private string NameOf(string itemId) => Items.TryGetValue(itemId, out var item) ? OrderJob.NameOf(item) : itemId;
+
+    private void Publish()
     {
         if (!Ledger.Active && startedAt >= 0 && finishedAt < 0) finishedAt = Clock.Elapsed.TotalSeconds;
         var lines = new List<OrderLine>();

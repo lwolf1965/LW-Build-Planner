@@ -52,11 +52,10 @@ internal class OlderSaveDialog : ScreenView
         var reset = DialogButton(Tr.T("btn.resetList"), () =>
         {
             PluginLog.Info("Older save dialog: orders stopped, list emptied.");
-            PlanStore.Clear();
             PlannerEngine.Enqueue(c =>
             {
-                OrderBook.Reset();
-                PlanService.Check(c, OrderMode.None, quiet: true);
+                GridPlans.ResetAll();
+                if (GridPlans.Current is { } plan) PlanService.Check(plan, c, OrderMode.None, quiet: true);
             });
             PlanStore.Say(Tr.T("hud.listReset"));
         });

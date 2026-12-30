@@ -139,4 +139,21 @@ internal static class StockScan
 
         return grids;
     }
+
+    /// <summary>
+    /// The grid and the player's other grids its crafters reach by conveyor (docked ships, a base behind a connector).
+    /// Asked for one part from one linked crafter: grids are joined as a whole, single containers are PlanReport's job.
+    /// </summary>
+    public static IReadOnlyCollection<GridStock> LinkedTo(GridStock scan, IReadOnlyDictionary<CubeGridComponent, GridStock> grids, HashSet<object> unlinked)
+    {
+        var linked = new List<GridStock> { scan };
+        if (grids.Count <= 1) return linked;
+        var maker = scan.Makers.FirstOrDefault(m => !unlinked.Contains(m.Entity));
+        var probe = scan.Stores.SelectMany(s => s.Items.Keys).FirstOrDefault();
+        if (maker == null || probe == null) return linked;
+        var reach = Conveyors.ReachableSet(maker.Input, probe);
+        reach.UnionWith(Conveyors.ReachableSet(maker.Output, probe));
+        linked.AddRange(grids.Values.Where(g => !ReferenceEquals(g, scan) && g.Stores.Any(s => reach.Contains(s.Inventory))));
+        return linked;
+    }
 }

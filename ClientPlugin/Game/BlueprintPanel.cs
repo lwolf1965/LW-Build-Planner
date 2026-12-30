@@ -186,6 +186,14 @@ internal static class BlueprintPanel
             var screen = host.GetVisualAncestors().FirstOrDefault(a => a.GetType().Name == "DetailsScreen") as Control;
             var selected = Value(viewModel, "_blueprintViewModel") ?? Value(handler, "_blueprintViewModel")
                            ?? Value(screen?.DataContext, "ViewModel");
+            if (!PlannerEngine.LocalServer)
+            {
+                Why("hidden: no game server in this process (multiplayer client), the planner works in single player only");
+                border.IsVisible = false;
+                blueprint = null;
+                MoveThumbnails();
+                return;
+            }
             if (lifetime == null || selected == null)
             {
                 Why($"hidden: view model {viewModel?.GetType().Name ?? "none"}, action handler {handler?.GetType().Name ?? "none"}, "
@@ -269,7 +277,7 @@ internal static class BlueprintPanel
         private void OnAdd()
         {
             if (lines == null) return;
-            var current = PlanStore.ProjectName;
+            var current = GridPlans.Current?.List.ProjectName;
             if (current != null && current != name && PlannerSettings.Current.ConfirmClear && !(armed && DateTime.Now - armedAt <= TimeSpan.FromSeconds(4)))
             {
                 armed = true;
@@ -280,7 +288,7 @@ internal static class BlueprintPanel
             }
             armed = false;
             PluginLog.Info($"Blueprint box: '{name}' added to the build list" + (current != null && current != name ? $", replacing '{current}'" : ""));
-            BlueprintRead.AddProject(name, lines);
+            BlueprintRead.AddProject(name, lines, () => Safe(Show));
             Show();
         }
 
@@ -306,7 +314,7 @@ internal static class BlueprintPanel
                     break;
             }
 
-            var current = PlanStore.ProjectName;
+            var current = GridPlans.Current?.List.ProjectName;
             add.IsVisible = lines != null;
             add.Content = armed ? Tr.T("btn.replaceBlueprint", Short(current))
                 : current == name ? Tr.T("btn.updateBlueprint")
@@ -317,10 +325,12 @@ internal static class BlueprintPanel
 
         private void Result(BlueprintCheck result)
         {
+            if (!string.IsNullOrEmpty(result.Grid)) Line(Tr.T("bp.grid", result.Grid), Head);
+            if (result.Creative) Line(Tr.T("bp.creative"), Good, 15);
             if (result.OreCost.Count > 0)
             {
                 Line(Tr.T("bp.oreCost"), Dim, 15);
-                Amounts(result.OreCost, Brushes.White, 6);
+                Amounts(result.OreCost, Brushes.White, 8);
             }
             if (result.NotMade.Count > 0)
             {
@@ -350,10 +360,13 @@ internal static class BlueprintPanel
                 FontWeight = bold ? FontWeight.Bold : FontWeight.Normal,
             });
 
-        /// <summary>Ore amounts: one per line (name left, amount right) in the left column, else on one wrapped line.</summary>
+        /// <summary>
+        /// Ore amounts, one per line (name left, amount right), at most max lines; the rest is counted on one more line as
+        /// "+N" (a modded ore list does not push the screenshots far down, hub review of PR #42).
+        /// </summary>
         private void Amounts(List<(string Name, long Amount)> items, IBrush brush, int max)
         {
-            foreach (var (itemName, amount) in items)
+            foreach (var (itemName, amount) in items.Take(max))
             {
                 var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(8, 0, 0, 0) };
                 row.Children.Add(new TextBlock { Text = itemName, Foreground = brush, FontSize = 17 });
@@ -362,6 +375,8 @@ internal static class BlueprintPanel
                 row.Children.Add(value);
                 content.Children.Add(row);
             }
+            if (items.Count > max)
+                content.Children.Add(new TextBlock { Text = "+" + (items.Count - max), Foreground = Dim, FontSize = 15, Margin = new Thickness(8, 0, 0, 0) });
         }
 
         private void Gap() => content.Children.Add(new Border { Height = 4 });

@@ -35,13 +35,13 @@ internal static class GPick
     private static Type uiFieldOwner;
     private static FieldInfo uiField;
 
-    /// <summary>Called every frame while a terminal screen exists.</summary>
     /// <summary>True while a terminal / G menu screen exists (its hook ran in the last 0.3 s).</summary>
     internal static bool TerminalOpen => Environment.TickCount64 - System.Threading.Volatile.Read(ref lastTerminalTick) < 300;
     private static long lastTerminalTick;
     // The last pick written to the log: the same block picked again (+ pressed several times) is not logged again.
     private static object lastPickLogged;
 
+    /// <summary>Called every frame while a terminal screen exists.</summary>
     public static void OnTerminalUpdate(object terminalViewModel)
     {
         System.Threading.Volatile.Write(ref lastTerminalTick, Environment.TickCount64);
@@ -68,6 +68,11 @@ internal static class GPick
             var open = openKey.IsBound && Edge(openKey.Vk, ref openLast);
             var add = addKey.IsBound && Edge(addKey.Vk, ref addLast);
             add |= addKey.Vk == VkPlus && Edge(VkNumPlus, ref numPlusLast);
+            if ((open || add) && !PlannerEngine.LocalServer)
+            {
+                SaySinglePlayer(); // a multiplayer client: nothing it queues would ever run
+                return;
+            }
             // The open key needs exactly its own modifiers (Ctrl+Shift+N is not Ctrl+N); the add key takes any, they are the steps.
             if (open && Down(VkControl) == openKey.Ctrl && Down(VkShift) == openKey.Shift && Down(VkAlt) == openKey.Alt)
                 OpenWithSelected(terminalViewModel);
@@ -86,6 +91,19 @@ internal static class GPick
         {
             PluginLog.Error("G menu pick failed: " + e);
         }
+    }
+
+    private static bool singlePlayerLogged;
+
+    /// <summary>A planner key on a multiplayer client: the player is told why nothing happens (logged once).</summary>
+    internal static void SaySinglePlayer()
+    {
+        if (!singlePlayerLogged)
+        {
+            singlePlayerLogged = true;
+            PluginLog.Info("A planner key was pressed without a game server in this process (multiplayer client): ignored, single player only.");
+        }
+        PlanStore.Say(Tr.T("hud.singlePlayer"));
     }
 
     private static bool Down(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -165,11 +183,14 @@ internal static class GPick
             return;
         }
         var step = PlanLimits.Step(pick.Armor, Down(VkShift), Down(VkControl), Down(VkAlt));
-        var added = PlanStore.AddOffered(pick, step);
-        var now = PlanStore.CountOf(pick.Key);
-        PlanStore.Say(added < step
-            ? Tr.T("hud.addedLimit", pick.Name, added, now, PlanLimits.Max(pick.Armor))
-            : Tr.T("hud.added", pick.Name, added, now));
+        GridPlans.WithNearest((plan, _) =>
+        {
+            var added = plan.List.AddOffered(pick, step);
+            var now = plan.List.CountOf(pick.Key);
+            plan.Say(added < step
+                ? Tr.T("hud.addedLimit", pick.Name, added, now, PlanLimits.Max(pick.Armor))
+                : Tr.T("hud.added", pick.Name, added, now));
+        });
     }
 
     /// <summary>Ctrl+N: remembers the block selected in the G menu (if any) and opens the planner window.</summary>
@@ -261,16 +282,22 @@ internal static class GPick
         return null;
     }
 
+    /// <summary>The EvaluateText() and EvaluateText(Func) of a text type, looked up once per type (part names are read often).</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, (MethodInfo Plain, MethodInfo Filtered)> TextMethods = new();
+
     /// <summary>Text of a LocalizableText or LocKey (EvaluateText), else ToString; "" for null.</summary>
     internal static string Text(object localizable)
     {
         if (localizable == null) return "";
         try
         {
-            var methods = localizable.GetType().GetMethods().Where(m => m.Name == "EvaluateText").ToList();
-            var plain = methods.FirstOrDefault(m => m.GetParameters().Length == 0);
+            var (plain, filtered) = TextMethods.GetOrAdd(localizable.GetType(), type =>
+            {
+                var methods = type.GetMethods().Where(m => m.Name == "EvaluateText").ToList();
+                return (methods.FirstOrDefault(m => m.GetParameters().Length == 0),
+                    methods.FirstOrDefault(m => m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(Func<string, string>)));
+            });
             if (plain != null) return plain.Invoke(localizable, null) as string ?? "";
-            var filtered = methods.FirstOrDefault(m => m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(Func<string, string>));
             if (filtered != null) return filtered.Invoke(localizable, new object[] { null }) as string ?? "";
         }
         catch (Exception) { /* fall through */ }
@@ -284,6 +311,9 @@ internal static class GPick
         catch (Exception) { return null; }
     }
 
+    /// <summary>The localized text type's EvaluateText(Func) per type, looked up once (null when it has none).</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, MethodInfo> EvaluateTexts = new();
+
     /// <summary>Display name of a block: its UI name, else the definition's path.</summary>
     public static string NameOf(CubeBlockDefinition block)
     {
@@ -291,8 +321,8 @@ internal static class GPick
         {
             var ui = block.UIData;
             var name = ui == null ? null : Reflect.Get(Reflect.Member(ui.GetType(), "Name"), ui);
-            var evaluate = name?.GetType().GetMethods().FirstOrDefault(m => m.Name == "EvaluateText" && m.GetParameters().Length == 1
-                                                                            && m.GetParameters()[0].ParameterType == typeof(Func<string, string>));
+            var evaluate = name == null ? null : EvaluateTexts.GetOrAdd(name.GetType(), type => type.GetMethods().FirstOrDefault(m =>
+                m.Name == "EvaluateText" && m.GetParameters().Length == 1 && m.GetParameters()[0].ParameterType == typeof(Func<string, string>)));
             var text = evaluate?.Invoke(name, new object[] { null }) as string;
             if (!string.IsNullOrWhiteSpace(text)) return text;
         }
