@@ -2,7 +2,7 @@
 
 English | [Русский](UserManual.ru.md)
 
-Version 0.1.1.0. Single player. Tested with Space Engineers 2 (Game2) 4.0.0.3169; a game update can change what the planner reads, so after one, check the log for "not available" warnings.
+Version 0.1.2.0. Single player. Tested with Space Engineers 2 (Game2) 4.1.1.97; a game update can change what the planner reads, so after one, check the log for "not available" warnings.
 
 ## 1. What it is for
 You want to build something: ten hydrogen thrusters, or a whole ship from a blueprint. The planner tells you which parts that needs, what is already in your storage, and orders the rest from your crafters, whole blocks at a time.

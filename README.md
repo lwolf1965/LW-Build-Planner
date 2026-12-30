@@ -4,7 +4,7 @@ English | [Русский](README.ru.md)
 
 Space Engineers 2 client plugin: pick blocks in the G menu, see the parts they need against your storage, and order those parts from your crafters in one go.
 
-Status: **0.1.1.0**, listed in PluginHub-SE2. Single player only. Works alongside [LW Cargo Manager](https://github.com/lwolf1965/LW-Cargo-Manager), which collects the finished parts into `[Parts]`.
+Status: **0.1.2.0**, listed in PluginHub-SE2. Single player only. Works alongside [LW Cargo Manager](https://github.com/lwolf1965/LW-Cargo-Manager), which collects the finished parts into `[Parts]`.
 
 ## What it does
 - **Pick** a block variant and size in the G menu and press `+` to add it to a build list (Shift / Ctrl for bigger steps).

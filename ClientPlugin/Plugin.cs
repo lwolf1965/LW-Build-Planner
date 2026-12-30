@@ -12,7 +12,7 @@ public class Plugin : IPlugin
 {
     public const string Name = "LwBuildPlanner";
     /// <summary>Plugin version, the only place to change it (AssemblyInfo.cs uses it). STAGE.FEATURE.FIX.BUILD, 0.1 = game alpha.</summary>
-    public const string Version = "0.1.1.0";
+    public const string Version = "0.1.2.0";
     public static Plugin Instance;
 
     // Injected by Pulsar (same mechanism as LW Cargo Manager).

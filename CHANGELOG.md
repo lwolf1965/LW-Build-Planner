@@ -2,7 +2,7 @@
 
 Version scheme: STAGE.FEATURE.FIX.BUILD (0.1 = game alpha).
 
-## Unreleased
+## 0.1.2.0
 - **Before you update:** let running orders finish. Lists and orders saved with an older version may not be carried over; then add the blueprint or blocks again and press Order missing.
 - Which grid: the planner works for the ship you sit in, else for the grid with the nearest crafter within 1 km (before: the grid with the most crafters anywhere in the world, so an order on a ship could go to a base on a planet). None in range: "no grid with crafters found within 1 km". The window's title shows the grid.
 - Grid selector at the top of the window: Auto (nearest: the ship's name), or one of your grids within 1 km with its distance and number of crafters, for example the big ship when a small one with a few crafters is parked on it. The selection also counts for the add key and blueprints, and goes back to Auto (with a message) when that grid is out of reach. It is saved with the world.
